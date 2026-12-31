@@ -6,18 +6,24 @@ import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.REMOTE_ARCHIVE_META_VARIABLE
 import io.legado.app.help.FileUtilsCommon
 import io.legado.app.help.book.BookHelpProviders
+import io.legado.app.help.glide.progress.reportImageProgress
+import io.legado.app.help.image.pageImageKey
 import io.legado.app.utils.AlphanumComparator
 import io.legado.app.utils.EncodingDetect
 import io.legado.app.utils.File
 import io.legado.app.utils.GSON
+import io.legado.app.utils.HtmlFormatter
 import io.legado.app.utils.fromJsonObject
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.readAllAndClose
 import io.legado.app.utils.textCharsetCodec
 import io.legado.app.utils.toJson
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlin.concurrent.Volatile
 
 /**
@@ -28,8 +34,8 @@ import kotlin.concurrent.Volatile
  * 而不是在 native 另写一份重复实现。
  *
  * # 平台差异的收敛方式 (全部走既有 provider/门面, 无 expect/actual 分叉)
- * - `android.graphics.Bitmap` / `BitmapFactory` → [BitmapProviders] (app: BitmapFactory;
- *   桌面: Skia; native: UIImage / PixelMap)
+ * - `android.graphics.Bitmap` / `BitmapFactory` → [BitmapProviders] (四端统一
+ *   `SharedBitmapProvider`: 栅格采样解码 / SVG 兜底渲染后转码 JPEG)
  * - `android.os.ParcelFileDescriptor` → [ZipFileWrapperFactory.CreateResult.closeable]
  *   (`AutoCloseable`, 兼容 PFD 与 native 资源)
  * - `BookHelp.cachePath` / `FileBook.getCoverPath` → [BookHelpProviders]
@@ -66,7 +72,20 @@ class CbzFile(var book: Book) {
         }
 
         override fun getImage(book: Book, href: String) =
-            getEFile(book).zipFile?.run { getEntry(href)?.let { getInputStream(it) } }
+            getEFile(book).zipFile?.run {
+                getEntry(href)?.let { entry ->
+                    // 远程包内取图: 区间读取的字节按该书内页身份上报, 漫画页转圈环心得真实百分比
+                    // (页地址在包内是条目名, 两本书的同名页必须分开计)
+                    if (this is RemoteZipWrapper) {
+                        val key = pageImageKey(book.bookUrl, href)
+                        getInputStream(entry) { read, total ->
+                            reportImageProgress(key, read, total, total > 0 && read >= total)
+                        }
+                    } else {
+                        getInputStream(entry)
+                    }
+                }
+            }
 
         override fun clear() = synchronized(lock) {
             eFile?.close(); eFile = null
@@ -83,11 +102,13 @@ class CbzFile(var book: Book) {
     private var closeable: AutoCloseable? = null
 
     @Volatile
-    private var zipFile: ZipFileWrapper? = null
-        get() = field ?: synchronized(instanceLock) {
-            field ?: ZipFileWrapperFactoryProviders.get().create(book)?.let { result ->
+    private var zipFileCache: ZipFileWrapper? = null
+
+    private val zipFile: ZipFileWrapper?
+        get() = zipFileCache ?: synchronized(instanceLock) {
+            zipFileCache ?: ZipFileWrapperFactoryProviders.get().create(book)?.let { result ->
                 closeable = result.closeable
-                result.wrapper.also { field = it }
+                result.wrapper.also { zipFileCache = it }
             }
         }
 
@@ -115,20 +136,23 @@ class CbzFile(var book: Book) {
                 ?.let { GSON.fromJsonObject<ZipImageCache>(it).getOrNull() }
         }.getOrNull()
 
-        val res = if (cache != null) {
-            (zipFile as? RemoteZipWrapper)?.restore(
-                cache.eocdOffset, cache.centralOffset, cache.entries
-            )
+        // 同一次读取只取一份 wrapper
+        val zf = zipFile
+        // 本地缓存照旧直接用; 远程缓存要先恢复中央目录, 恢复失败 (旧缓存没有展示名) 才丢弃,
+        // 走下面的冷路径重新解析并写回 —— 只有远程旧缓存首次读取会重新解析
+        val cacheUsable = if (zf is RemoteZipWrapper) {
+            cache != null && zf.restore(cache.eocdOffset, cache.centralOffset, cache.entries)
+        } else {
+            cache != null
+        }
+        val res = if (cacheUsable && cache != null) {
             cache.entries
         } else {
 
-            zipFile?.run {
-                runCatching {
-                    entries().asSequence().filter {
-                        !it.isDirectory && AppPattern.imgFileRegex.matches(it.name)
-                    }.sortedWith(compareBy(AlphanumComparator) { it.name }).toList()
-                }.onFailure { AppLog.put("读取Cbz图片列表失败\n${it.message}", it) }
-                    .getOrNull()
+            zf?.run {
+                entries().asSequence().filter {
+                    !it.isDirectory && AppPattern.imgFileRegex.matches(it.name)
+                }.sortedWith(compareBy(AlphanumComparator) { it.name }).toList()
             }?.also { entries ->
                 saveCache(cachePath, entries)
             }
@@ -149,6 +173,8 @@ class CbzFile(var book: Book) {
         )
         runCatching {
             FileUtilsCommon.writeBytes(cachePath, GSON.toJson(newCache).encodeToByteArray())
+        }.onFailure {
+            AppLog.put("写入Cbz图片缓存失败\n${it.message}", it)
         }
     }
 
@@ -170,52 +196,96 @@ class CbzFile(var book: Book) {
     }
 
     fun close() = synchronized(instanceLock) {
-        zipFile?.close()
-        runCatching { closeable?.close() }
-        zipFile = null
+        ignoreError { zipFileCache?.close() }
+        ignoreError { closeable?.close() }
+        zipFileCache = null
         closeable = null
         imageEntries = null
         imageEntriesByChapter = null
     }
 
     private fun upBookInfo() {
-        val zf = zipFile ?: run { eFile = null; book.intro = "书籍导入异常"; return }
-        if (book.coverUrl.isNullOrEmpty()) book.coverUrl = BookHelpProviders.get().getCoverPath(book.bookUrl)
-        if (book.name.isBlank()) book.name = book.originName.substringBeforeLast(".")
-        if (book.charset.isNullOrEmpty()) book.charset = getZipCharsetName()
+        try {
+            val zf = zipFile
+                ?: throw IllegalStateException("读取Cbz文件失败: ${book.bookUrl}")
+            if (book.coverUrl.isNullOrEmpty()) book.coverUrl = BookHelpProviders.get().getCoverPath(book.bookUrl)
+            if (book.name.isBlank()) book.name = book.originName.substringBeforeLast(".")
+            val pages = imageEntries ?: throw IllegalStateException("读取Cbz图片列表失败: ${book.bookUrl}")
+            if (pages.isEmpty()) throw IllegalStateException("CBZ 中没有可读图片: ${book.bookUrl}")
+            if (book.charset.isNullOrEmpty()) book.charset = getZipCharsetName()
 
-        (zf as? RemoteZipWrapper)?.apply {
-            imageEntries
-            preload()
-            book.variable = "cbz:$eocdOffset,$centralOffset,$fileSize"
+            (zf as? RemoteZipWrapper)?.apply {
+                preload()
+                book.putVariable(
+                    REMOTE_ARCHIVE_META_VARIABLE,
+                    "cbz:$eocdOffset,$centralOffset,$fileSize"
+                )
+            }
+            book.wordCount = "${pages.size}页"
+            extractCover(zf)
+            // 与目录漫画同机制: 记下约定名封面条目, 正文分页按变量排除 (首图兜底不写, 仍留在正文)
+            conventionalCoverEntry()?.name?.let {
+                book.putVariable(MEDIA_DIR_COVER_VARIABLE, it)
+            }
+            parseComicInfo(zf)
+        } catch (t: Throwable) {
+            close()
+            eFile = null
+            throw t
         }
-        book.wordCount = "${imageEntries?.size ?: 0}页"
-        extractCover(zf)
-        parseComicInfo(zf)
     }
 
     /**
-     * 提取封面: 取首张图片解码压缩为 JPEG 写入 [book.coverUrl]。
+     * 提取封面: 约定名 (cover/poster/folder) 的图优先, 没有才取首张图片; 解码压缩为 JPEG 写入 [book.coverUrl]。
      *
      * 原实现用 `android.graphics.BitmapFactory.decodeStream` + `Bitmap.compress`,
-     * 下沉后改用 [BitmapProviders] 接口 (app: BitmapFactory; 桌面: Skia; native: 平台解码),
-     * 行为一致, 仅多一层 provider 间接。
+     * 下沉后改用 [BitmapProviders] 接口 (四端统一 SharedBitmapProvider: 栅格采样解码 /
+     * SVG 兜底渲染后转码 JPEG)。
      */
     private fun extractCover(zf: ZipFileWrapper) {
         val coverUrl = book.coverUrl ?: return
         // coverUrl 是落库存储引用 (桌面端 oldCovers/ 相对引用), 读写文件前先解析为本地路径
         val coverPath = resolveStoredLocalPath(coverUrl)
         if (FileUtilsCommon.exist(coverPath)) return
-        imageEntries?.firstOrNull()?.let { entry ->
-            runCatching {
-                val input = zf.getInputStream(entry) ?: return@runCatching
-                try {
-                    BitmapProviders.get().decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
-                } finally {
-                    runCatching { input.close() }
-                }
+        coverEntry()?.let { entry ->
+            try {
+                val bitmapProvider = BitmapProviders.get()
+                val input = zf.getInputStream(entry) ?: return@let
+                val written = bitmapProvider.decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
+                if (!written) AppLog.put("提取Cbz封面失败\n封面图片无法转换为 JPEG")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.put("提取Cbz封面失败\n${e.message}", e)
             }
         }
+    }
+
+    /** 书封面条目: 约定名优先, 没有才取首张 (首图兜底时封面同时仍是正文第一页)。 */
+    private fun coverEntry(): ZipEntry? = conventionalCoverEntry() ?: imageEntries?.firstOrNull()
+
+    /**
+     * 按约定名挑封面: 文件名 (去后缀) 为 cover/poster/folder 的图; 层级浅的优先,
+     * 同层按 cover → poster → folder 的顺序。没命中返回 null (不能拿“顺序第一个”凑)。
+     */
+    private fun conventionalCoverEntry(): ZipEntry? {
+        val bases = listOf("cover", "poster", "folder")
+        var best: ZipEntry? = null
+        var bestDepth = Int.MAX_VALUE
+        var bestRank = Int.MAX_VALUE
+        for (entry in imageEntries ?: return null) {
+            val path = entry.name.replace('\\', '/')
+            val base = path.substringAfterLast('/').substringBeforeLast('.').lowercase()
+            val rank = bases.indexOf(base)
+            if (rank < 0) continue
+            val depth = path.count { it == '/' }
+            if (depth < bestDepth || depth == bestDepth && rank < bestRank) {
+                best = entry
+                bestDepth = depth
+                bestRank = rank
+            }
+        }
+        return best
     }
 
     private fun parseComicInfo(zf: ZipFileWrapper) {
@@ -225,51 +295,13 @@ class CbzFile(var book: Book) {
             val xml = try {
                 input.readAllAndClose().decodeToString()
             } finally {
-                runCatching { input.close() }
+                ignoreError { input.close() }
             }
-            val doc = Ksoup.parse(xml, parser = Parser.xmlParser())
-
-            fun field(tag: String) =
-                doc.selectFirst(tag)?.text()?.trim()?.takeUnless { it.isBlank() }
-
-            val title = field("Title")
-            val series = field("Series")
-            val volume = field("Volume")
-            val number = field("Number")
-            (title ?: buildString {
-                series?.let(::append)
-                volume?.let { append(" Vol.").append(it) }
-                number?.let { append(" #").append(it) }
-            }.takeIf { it.isNotBlank() })?.let { book.name = it }
-
-            (field("Writer")
-                ?: field("Penciller")
-                ?: field("Inker")
-                ?: field("CoverArtist"))
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.joinToString("\n")
-                ?.takeUnless { it.isBlank() }
-                ?.let { book.author = it }
-
-            field("Summary")?.let { book.intro = it }
-
-            val date = listOfNotNull(field("Year"), field("Month"), field("Day"))
-                .joinToString("-").takeIf { it.isNotBlank() }
-            val kinds = listOfNotNull(
-                field("Genre"),
-                field("Tags"),
-                field("Characters"),
-                field("Teams"),
-                field("Publisher"),
-                field("LanguageISO"),
-                date,
-            ).flatMap { it.split(",", "，", ";").map(String::trim) }
-                .filter { it.isNotBlank() }
-                .distinct()
-            if (kinds.isNotEmpty()) book.kind = kinds.joinToString(",")
-        }.onFailure { AppLog.put("解析ComicInfo.xml失败\n${it.message}", it) }
+            applyComicInfoXml(book, xml)
+        }.onFailure {
+            if (it is CancellationException) throw it
+            AppLog.put("解析ComicInfo.xml失败\n${it.message}", it)
+        }
     }
 
     private fun getChapterList(): ArrayList<BookChapter> {
@@ -279,20 +311,31 @@ class CbzFile(var book: Book) {
         book.totalChapterNum = chapters.size
 
         val keys = chapters.keys.sortedWith(AlphanumComparator)
-        val commonPrefix = keys.firstOrNull()?.substringBeforeLast("/", "")
-            ?.takeIf { prefix -> prefix.isNotEmpty() && keys.all { it.startsWith("$prefix/") } }
+        // 分组键 (目录) 的展示路径: 优先取组内某条目的解码名里的目录段, 取不到则沿用原始键。
+        // decoded 表示这份路径是否真的来自 wrapper 的解码名 —— 不能用 displayKey != key 推断:
+        // 本地 EFS 条目的原键本就是 Unicode, 两者相等时再按 Latin-1 解码会破坏名称
+        val displayKeys = keys.map { key ->
+            val decodedPath = chapters[key]?.firstOrNull()
+                ?.let { entry -> zipFile?.displayName(entry) }
+                ?.replace('\\', '/')
+                ?.substringBeforeLast('/', key)
+            Triple(key, decodedPath ?: key, decodedPath != null)
+        }
+        val commonPrefix = displayKeys.firstOrNull()?.second?.substringBeforeLast("/", "")
+            ?.takeIf { prefix -> prefix.isNotEmpty() && displayKeys.all { it.second.startsWith("$prefix/") } }
             ?.let { "$it/" } ?: ""
 
-        return keys.mapIndexedTo(ArrayList()) { i, f ->
-            val displayTitle = if (commonPrefix.isNotEmpty() && f.startsWith(commonPrefix)) {
-                f.substring(commonPrefix.length)
-            } else f
+        return displayKeys.mapIndexedTo(ArrayList()) { i, (f, displayKey, decoded) ->
+            val displayTitle = if (commonPrefix.isNotEmpty() && displayKey.startsWith(commonPrefix)) {
+                displayKey.substring(commonPrefix.length)
+            } else displayKey
 
             BookChapter(
+                // 章节地址与图片查找始终用原始条目键
                 url = f,
                 title = if (displayTitle.isNotEmpty()) {
-                    // zip 条目名按 ISO-8859-1 字节存入, 需按探测到的字符集还原显示名
-                    decodeEntryName(displayTitle, charsetName)
+                    // 已从 wrapper 取到解码路径则直接用; 回退到原始键时才按探测到的代码页还原
+                    if (decoded) displayTitle else decodeEntryName(displayTitle, charsetName)
                 } else "正文",
                 bookUrl = book.bookUrl,
                 index = i,
@@ -315,6 +358,62 @@ class CbzFile(var book: Book) {
     private fun String.toLatin1Bytes(): ByteArray = ByteArray(length) { this[it].code.toByte() }
 
     private fun getContent(chapter: BookChapter): String? {
-        return getChapters()[chapter.url]?.joinToString("") { "<img src=\"${it.name}\"/>" }
+        // 约定名封面不是页; 顺序首图兜底的封面仍按第一页保留 (老书无变量记录时现场判断)
+        val coverName = book.getVariable(MEDIA_DIR_COVER_VARIABLE)
+            .takeIf { it.isNotBlank() } ?: conventionalCoverEntry()?.name
+        return getChapters()[chapter.url]
+            ?.filter { it.name != coverName }
+            ?.joinToString("") { "<img src=\"${HtmlFormatter.escapeAttr(it.name)}\"/>" }
+            ?.takeIf { it.isNotEmpty() }
     }
+}
+
+/**
+ * 把 ComicInfo XML 文本里的元数据写进书。
+ *
+ * Title 缺失时用 系列 + 卷/期 拼; 作者取 Writer/Penciller/Inker/CoverArtist; 简介取 Summary。
+ */
+fun applyComicInfoXml(book: Book, xml: String) {
+    val doc = Ksoup.parse(xml, parser = Parser.xmlParser())
+
+    fun field(tag: String) =
+        doc.selectFirst(tag)?.text()?.trim()?.takeUnless { it.isBlank() }
+
+    val title = field("Title")
+    val series = field("Series")
+    val volume = field("Volume")
+    val number = field("Number")
+    (title ?: buildString {
+        series?.let(::append)
+        volume?.let { append(" Vol.").append(it) }
+        number?.let { append(" #").append(it) }
+    }.takeIf { it.isNotBlank() })?.let { book.name = it }
+
+    (field("Writer")
+        ?: field("Penciller")
+        ?: field("Inker")
+        ?: field("CoverArtist"))
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.joinToString("\n")
+        ?.takeUnless { it.isBlank() }
+        ?.let { book.author = it }
+
+    field("Summary")?.let { book.intro = it }
+
+    val date = listOfNotNull(field("Year"), field("Month"), field("Day"))
+        .joinToString("-").takeIf { it.isNotBlank() }
+    val kinds = listOfNotNull(
+        field("Genre"),
+        field("Tags"),
+        field("Characters"),
+        field("Teams"),
+        field("Publisher"),
+        field("LanguageISO"),
+        date,
+    ).flatMap { it.split(",", "，", ";").map(String::trim) }
+        .filter { it.isNotBlank() }
+        .distinct()
+    if (kinds.isNotEmpty()) book.kind = kinds.joinToString(",")
 }

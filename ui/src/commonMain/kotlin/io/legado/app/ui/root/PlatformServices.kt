@@ -66,7 +66,7 @@ data class SavedRef(val value: String)
  * 用户选定的一个文件 (多选入口回传)。
  *
  * [ref] 的形态随端: 安卓是 SAF 文档地址 (`content://`, 交本端导入链使用), 桌面是绝对路径,
- * iOS 是系统复制进沙盒的临时路径, 鸿蒙是应用缓存里的物化路径 —— 各端导入链原样消费自己的形态。
+ * iOS 是系统复制进沙盒临时目录的路径, 鸿蒙是应用缓存里的物化路径。
  * [name] 是文件名 (扩展名判定与提示用): 安卓取提供方显示名, 其余端取回传路径的文件名。
  */
 data class PickedFile(val ref: String, val name: String)
@@ -502,7 +502,7 @@ data class FileFilter(
         )
 
         /**
-         * 本地书导入 (书文件与压缩包)。
+         * 本地书导入 (书文件、压缩包、音频与视频)。
          *
          * 不给 [FileFilter.mimeTypes]: 安卓 SAF 面板按 MIME 过滤时, 提供方常把书文件报成
          * `application/octet-stream` 而整类置灰, 过滤交给面板的后缀/类型映射与调用方的扩展名复核。

@@ -6,6 +6,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.material.ButtonDefaults
 import androidx.compose.material.Checkbox
 import androidx.compose.material.CheckboxDefaults
@@ -40,6 +42,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -49,9 +52,9 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.legado.app.ui.compose.platform.rememberColor
@@ -129,10 +132,21 @@ fun AppFilletTextButton(
             .background(normalBg)
             .then(if (focusable) Modifier else Modifier.focusProperties { canFocus = false })
             .then(
-                if (onClick != null || onLongClick != null) Modifier.combinedClickable(
-                    onClick = { onClick?.invoke() },
-                    onLongClick = onLongClick,
-                ) else Modifier
+                when {
+                    onClick != null -> Modifier.combinedClickable(
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
+
+                    onLongClick != null -> {
+                        val longClick = onLongClick
+                        Modifier.pointerInput(longClick) {
+                            detectTapGestures(onLongPress = { longClick() })
+                        }
+                    }
+
+                    else -> Modifier
+                }
             )
             .padding(
                 horizontal = filletChipPaddingH - DesignTokens.spacingXs,
@@ -249,7 +263,7 @@ fun AppSwitch(
             )
             Box(
                 Modifier
-                    .offset(x = thumbOffset)
+                    .offset { IntOffset(thumbOffset.roundToPx(), 0) }
                     .size(thumbSize)
                     .shadow(2.dp, CircleShape)
                     .background(thumbColor, CircleShape),
@@ -406,7 +420,7 @@ fun AppUnderlineTextField(
     placeholder: String? = null,
     readOnly: Boolean = false,
     singleLine: Boolean = false,
-    visualTransformation: VisualTransformation = VisualTransformation.None,
+    visualTransformation: OutputTransformation? = null,
     trailingIcon: @Composable (() -> Unit)? = null,
 ) {
     AppTextField(

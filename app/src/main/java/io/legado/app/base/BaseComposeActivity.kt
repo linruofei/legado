@@ -5,9 +5,9 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.MotionEvent
+import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.compose.setContent
-import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -41,6 +41,8 @@ import io.legado.app.utils.hideSoftInput
 import io.legado.app.utils.observeEvent
 import io.legado.app.utils.setLightNavigationBar
 import io.legado.app.utils.setLightStatusBar
+import io.legado.app.utils.isNightMode
+import io.legado.app.utils.sysConfiguration
 import io.legado.app.utils.setNavigationBarColorAuto
 import io.legado.app.utils.setStatusBarColorAuto
 import io.legado.app.utils.windowSize
@@ -55,10 +57,13 @@ abstract class BaseComposeActivity(
     private val theme: Theme = Theme.Auto,
     private val toolBarTheme: Theme = Theme.Auto,
     private val imageBg: Boolean = true
-) : AppCompatActivity() {
+) : ComponentActivity() {
 
     /** 本宿主的文件选择会话: onCreate 内随宿主建立, 随宿主存亡; 动态入口只发起请求。 */
     val handleFileSession by lazy { HandleFileSession(this) }
+
+    /** 是否在 onCreate 挂 Compose 内容; false 时子类自定去向 (欢迎页关闭即转发主界面, 不建组合)。 */
+    protected open val composesContent: Boolean = true
 
     private var needRecreate = false
 
@@ -77,6 +82,7 @@ abstract class BaseComposeActivity(
         // 重建后接回在途请求 (宿主 ViewModel 记录) 并登记各系统通道的进程死亡占用:
         // 无主旧结果只排空, 不交给新请求
         handleFileSession.restoreFrom(savedInstanceState)
+        if (!composesContent) return
         setupSystemBar()
         upBackgroundImage()
         setContent {
@@ -203,6 +209,13 @@ abstract class BaseComposeActivity(
         // 故不再按多窗口状态分叉
         if (fullScreen) {
             edgeToEdge()
+        }
+        // 透明宿主: 系统栏底色交给页外内容, 图标明暗跟随系统深浅色; 深链透明壳同此
+        if (theme == Theme.Transparent) {
+            val isSystemNight = sysConfiguration.isNightMode
+            setLightStatusBar(!isSystemNight)
+            setLightNavigationBar(!isSystemNight)
+            return
         }
         val bg = ThemeConfig.curBgImagePath
         if (bg.isNullOrBlank()) {

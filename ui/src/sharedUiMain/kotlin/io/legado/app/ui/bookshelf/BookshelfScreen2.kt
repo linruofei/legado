@@ -8,6 +8,7 @@ import androidx.compose.material.IconButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +84,13 @@ internal fun BookshelfScreen2(
     val capabilities = LocalPlatformCapabilities.current
     // 单一数据源: 根级=IdRoot 未分组书, 分组内=该组书 (读 VM 缓存切片, 无独立 Room 流)
     val booksCache by viewModel.booksCache.collectAsState()
+    // 封面比例收敛: 活跃集合与样式1同口径 (全量分组书籍+分组封面), 下钻/返回层级不清理
+    // 仍保留的资源比例; 持有者由路由层下发
+    val coverRatioState = LocalCoverRatioLayout.current
+    val activeCoverResources = remember(groups, booksCache) {
+        shelfActiveCoverResources(groups, booksCache)
+    }
+    SideEffect { coverRatioState?.updateActiveResources(activeCoverResources) }
 
     // 当前层级: IdRoot=根级, 其他=已进入的分组 (对照 BookshelfFragment2.groupId)
     // rememberSaveable: 页面脱离组合 (进入详情页) 与重建出栈时保留已进入的分组
@@ -109,12 +117,13 @@ internal fun BookshelfScreen2(
     val items: List<Any> = remember(groupId, groups, books) {
         if (groupId != BookGroup.IdRoot) books else groups + books
     }
-    // 对照 applyGroupState: 分组内取分组名, 根级取"书架"; 下拉刷新跟随分组开关且空列表禁用
+    // 对照 applyGroupState: 分组内取分组名, 根级取"书架"; 下拉刷新按可刷书籍判断,
+    // 书籍列表为空时禁用 (组标题条目不算可刷内容)
     val group = groups.find { it.groupId == groupId }
     val rootTitle = stringResource(Res.string.bookshelf)
     val baseTitle = group?.groupName ?: rootTitle
     val title = if (showGroupCount) "$baseTitle (${books.size})" else baseTitle
-    val refreshEnabled = (group?.enableRefresh ?: true) && items.isNotEmpty()
+    val refreshEnabled = books.isNotEmpty()
 
     // 对照 BookshelfFragment2.back(): 分组内消费返回事件回根级, 根级不消费 (交给宿主双击退出)。
     // isRootTop 门控: 栈内页面保持同一 Composition, 压栈页面打开时不可见书架页仍注册着本拦截器;

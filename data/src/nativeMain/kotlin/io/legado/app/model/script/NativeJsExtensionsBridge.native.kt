@@ -17,6 +17,7 @@ import io.legado.app.help.crypto.NativeSymmetricCrypto
 import io.legado.app.help.http.StrResponse
 import io.legado.app.help.source.SourceCacheProvider
 import io.legado.app.help.source.SourceNetworkProvider
+import io.legado.app.help.ui.OpenVideoPlayerProviders
 import io.legado.app.model.analyzeRule.AnalyzeRuleCore
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
 import io.legado.app.model.analyzeRule.QueryTTF
@@ -55,7 +56,6 @@ import io.legado.app.napi.quickjs.qjs_NewInt32
 import io.legado.app.napi.quickjs.qjs_NewString
 import io.legado.app.napi.quickjs.qjs_ValueGetBool
 import io.legado.app.napi.quickjs.qjs_ToCString
-import io.legado.app.napi.quickjs.qjs_ValueGetFloat64
 import io.legado.app.napi.quickjs.qjs_ValueGetInt
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CValue
@@ -91,11 +91,13 @@ import kotlinx.atomicfu.locks.synchronized
  * 3. [NativeJsEngine.toJsValue] 识别 JsExtensionsCommon 时, 注册 handle, 调 `__createJavaObj(handle)` 得到 JS 对象;
  * 4. JS 调用 `java.md5Encode("str")` → JS 层 `__nativeDispatch(handle, 101, ["str"])` → C 回调 → Kotlin 分派。
  *
- * # 为什么不用 JSClassDef + opaque
+ * # 为什么 JsExtensionsCommon 桥不用 JSClassDef + opaque
  * JSClassDef + opaque + StableRef 是更"正规"的方案, 但实现复杂 (finalizer / StableRef 生命周期管理),
  * 且 cinterop 绑定 JSClassDef 结构体的 finalizer 函数指针类型映射容易出错。
  * 本方案用 handle 表 + JS 层闭包捕获 handle, 避免了 C 层面的上下文传递,
  * 只需 1 个 staticCFunction (C 函数不能捕获上下文), 所有方法分派在 Kotlin 层完成。
+ * ImageOps 需要脚本跨语句真实持有图片对象, 由 NativeImageBridge.native.kt 的顶层包装函数单独用
+ * JSClassDef + opaque + func_data 承载, 不复用本桥的 eval 末尾数字 handle 协议。
  *
  * # handle 生命周期
  * - handleTable 用强引用, 防止 Kotlin 对象在 JS 使用期间被 GC;
@@ -114,10 +116,10 @@ import kotlinx.atomicfu.locks.synchronized
  * - 1200-1299: Sign 对象方法 (setPrivateKey/setPublicKey/sign/signHex/verify)
  * - 300-399: 网络族手写特例 (ajax/ajaxAll/connect/webView 系/getCookie; 309-311 java get/head/post,
  *   312 java.post 字节体重载, 313 java.strResponse)
- * - 400-499: UI/杂项手写特例 (log/logType/openUrl/startBrowser 系/startBrowserAwait)
+ * - 400-499: UI/杂项手写特例 (log/logType/openUrl/startBrowser 系/startBrowserAwait/openVideoPlayer 410/411)
  * - 500-599: 字体族手写特例
- * - 600-699: 文件/压缩族手写特例 (getZip/getRar/get7zStringContent、decompressString 613、
- *   downloadFile 616、cacheFile 617; getFile/readFile/readTxtFile/deleteFile/解压全族/importScript 已由生成表接管)
+ * - 600-699: 文件/压缩族手写特例 (getZipStringContent 610、decompressString 613、
+ *   downloadFile 616、cacheFile 617; getFile/readFile/deleteFile/ZIP 解压/importScript 由生成表接管)
  * - 700-799: Connection.Response 对象方法 (java.get/head/post 返回值: body/statusCode/url/header/cookie 等;
  *   规整方法已由 KSP 生成表接管, 手写仅剩 704 url()/712 method() 特例)
  * - 1300-1399: QueryTTF 对象方法 (规整函数手写闭包与生成表并存: 生成注入点在 JS 工厂
@@ -175,12 +177,18 @@ object NativeJsExtensionsBridge {
     /**
      * 注册 dispatch 返回的新对象, 并把 handle 挂到当前 eval scope 上。
      *
-     * 只登记到全局表而不挂 scope 的 handle 在 eval 结束后无人注销 (强引用残留),
-     * 随每次脚本调用累积; 挂到 scope 后与 [NativeJsEngine] 的 scope 关闭回收同路。
+     * 必须先取得真实 owner scope 再注册: 无当前 scope 时直接报错, 不产生无人注销的强引用 handle。
      */
     fun registerScopedObject(obj: Any): Long {
+        val scope = NativeJsEngine.currentScope()
+            ?: error("registerScopedObject: 当前线程无 JS 执行 scope, 无法登记 handle 归属")
+        return registerOwnedObject(obj, scope)
+    }
+
+    /** 注册到调用方明确持有的 owner scope ([createJsObject] 的 scope 参数)。 */
+    private fun registerOwnedObject(obj: Any, scope: NativeJsScope): Long {
         val handle = registerObject(obj)
-        NativeJsEngine.currentScope()?.handles?.add(handle)
+        scope.handles.add(handle)
         return handle
     }
 
@@ -212,8 +220,7 @@ object NativeJsExtensionsBridge {
         ext: Any,
         scope: NativeJsScope
     ): CValue<JSValue> {
-        val handle = registerObject(ext)
-        scope.handles.add(handle)
+        val handle = registerOwnedObject(ext, scope)
         // 调用 JS 工厂函数 __createJavaObj(handle) 或 __createCryptoObj(handle)
         val factoryFn = when (ext) {
             is SymmetricCrypto -> "__createCryptoObj"
@@ -278,7 +285,8 @@ object NativeJsExtensionsBridge {
         val ctxNotNull = ctx ?: return jsUndefined()
         if (argc < 3 || argv == null) return jsUndefined()
         try {
-            val handle = qjs_ValueGetFloat64(argv[0L].readValue()).toLong()
+            val handle = readJsNumberValue(argv[0L].readValue())?.toLong()
+                ?: return jsUndefined()
             val methodId = qjs_ValueGetInt(argv[1L].readValue())
             val argsArray = argv[2L].readValue()
             val obj = getObject(handle) ?: return jsUndefined()
@@ -308,6 +316,13 @@ object NativeJsExtensionsBridge {
         methodId: Int,
         argsArray: CValue<JSValue>
     ): CValue<JSValue> {
+        // 无界面宿主时直接返回 undefined，不转换或校验参数。
+        if ((methodId == 410 || methodId == 411) &&
+            obj is JsExtensionsCommon &&
+            OpenVideoPlayerProviders.getOrNull() == null
+        ) {
+            return jsUndefined()
+        }
         // KSP 生成表优先: 未命中 (NONE) 落下方手写分支。生成物为纯 Kotlin (无 cinterop 依赖),
         // 返回值经 [nativeResultToJs] 转 JSValue (与手写分支同层转换语义)。
         // registerHandle: REF 返回白名单方法 (如 Response.parse) 注册对象 handle,
@@ -317,7 +332,7 @@ object NativeJsExtensionsBridge {
                 obj,
                 methodId,
                 jsArrayToList(ctx, argsArray),
-                ::registerObject
+                { registerScopedObject(it) }
             )
         if (generated !== NativeDispatchResult.NONE) return nativeResultToJs(ctx, generated)
         // 生成表段 (5000-5999) 未命中 = KSP 漏生成 / jsapi.nativeTargets 配置漂移 / 新增方法没重新生成。
@@ -780,6 +795,23 @@ object NativeJsExtensionsBridge {
                 val resp = obj.startBrowserAwait(args.getString(0), args.getString(1), refetch)
                 qjs_NewFloat64(ctx, registerScopedObject(resp).toDouble())
             }
+            obj is JsExtensionsCommon && methodId == 410 -> {
+                // openVideoPlayer(url, title) — 元数严格 2 (wrapper 按真实元数路由)
+                require(args.size == 2) {
+                    "openVideoPlayer: 需要 2 个参数, 收到 ${args.size}"
+                }
+                obj.openVideoPlayer(args.getString(0), args.getString(1))
+                jsUndefined()
+            }
+            obj is JsExtensionsCommon && methodId == 411 -> {
+                // openVideoPlayer(url, title, isFloat) — 第三参严格 Boolean, 非法类型报错
+                val isFloat = args.getOrNull(2)
+                require(isFloat is Boolean) {
+                    "openVideoPlayer: 第三参 isFloat 需要 Boolean, 收到 $isFloat"
+                }
+                obj.openVideoPlayer(args.getString(0), args.getString(1), isFloat)
+                jsUndefined()
+            }
             // ============ 字体族 (500-599) ============
             obj is JsExtensionsCommon && methodId == 501 -> {
                 // queryTTF(data[, useCache]) → QueryTTF handle (null → 0, JS 层转 null)
@@ -802,22 +834,6 @@ object NativeJsExtensionsBridge {
                 stringToJsValue(ctx, obj.replaceFont(args.getString(0), err, cor, filter))
             }
 
-            obj is JsExtensionsCommon && methodId == 611 -> {
-                // getRarStringContent(url, path[, charsetName])
-                val charset = args.getOrNull(2) as? String
-                val text = if (charset != null) {
-                    obj.getRarStringContent(args.getString(0), args.getString(1), charset)
-                } else obj.getRarStringContent(args.getString(0), args.getString(1))
-                stringToJsValue(ctx, text)
-            }
-            obj is JsExtensionsCommon && methodId == 612 -> {
-                // get7zStringContent(url, path[, charsetName])
-                val charset = args.getOrNull(2) as? String
-                val text = if (charset != null) {
-                    obj.get7zStringContent(args.getString(0), args.getString(1), charset)
-                } else obj.get7zStringContent(args.getString(0), args.getString(1))
-                stringToJsValue(ctx, text)
-            }
             obj is JsExtensionsCommon && methodId == 613 -> {
                 // decompressString(data, format[, charsetName]) — charsetName 缺省/空串时按内容自动检测编码
                 stringToJsValue(
@@ -1054,6 +1070,11 @@ function __createJavaObj(handle) {
     obj.startBrowserAwait = function(url, title, refetchAfterSuccess) {
         return __createStrResponseObj(__nativeDispatch(handle, 409, [url, title, refetchAfterSuccess]));
     };
+    obj.openVideoPlayer = function(url, title, isFloat) {
+        // 两重载按实参个数选择，三参重载的 Boolean 由 native 校验。
+        var args = Array.prototype.slice.call(arguments);
+        __nativeDispatch(handle, arguments.length === 3 ? 411 : 410, args);
+    };
     // ============ 字体族 (500-599) ============
     obj.queryTTF = function(data, useCache) { return __createQueryTTFObj(__nativeDispatch(handle, 501, [data, useCache])); };
     obj.queryBase64TTF = function(data) { return __createQueryTTFObj(__nativeDispatch(handle, 502, [data])); };
@@ -1065,8 +1086,6 @@ function __createJavaObj(handle) {
     // ============ 文件/压缩族 (600-699) ============
     obj.readTxtFile = function(path, charsetName) { return __nativeDispatch(handle, 603, [path, charsetName]); };
     obj.getZipStringContent = function(url, path, charsetName) { return __nativeDispatch(handle, 610, [url, path, charsetName]); };
-    obj.getRarStringContent = function(url, path, charsetName) { return __nativeDispatch(handle, 611, [url, path, charsetName]); };
-    obj.get7zStringContent = function(url, path, charsetName) { return __nativeDispatch(handle, 612, [url, path, charsetName]); };
     obj.decompressString = function(data, format, charsetName) { return __nativeDispatch(handle, 613, [data, format, charsetName]); };
     // decompressBytes 不在此手写: KSP 生成表已接管 (5000+ 段, JS 面经 @@methods 注入)
     obj.downloadFile = function(a, b) { return __nativeDispatch(handle, 616, [a, b]); };
@@ -1283,7 +1302,7 @@ function __createJsUrlObj(handle) {
             return qjs_ValueGetBool(v) != 0
         }
         if (qjs_IsNumber(v) != 0) {
-            return qjs_ValueGetFloat64(v)
+            return readJsNumberValue(v)
         }
         if (qjs_IsString(v) != 0) {
             return jsValueToString(ctx, v)
@@ -1305,7 +1324,7 @@ function __createJsUrlObj(handle) {
      *
      * `JS_SetPropertyStr` 转移 value 所有权, 无需额外 JS_FreeValue。
      */
-    private fun jsThrowError(ctx: CPointer<JSContext>, message: String): CValue<JSValue> {
+    internal fun jsThrowError(ctx: CPointer<JSContext>, message: String): CValue<JSValue> {
         val err = JS_NewError(ctx)
         JS_SetPropertyStr(ctx, err, "message", qjs_NewString(ctx, message))
         return JS_Throw(ctx, err)

@@ -1,6 +1,6 @@
 // TVBox 桌面测试运行时: 任何需要真跑 TVBox 取数链路的用例先调 [bootstrap]。
 //
-// 与 headless 入口同一套启动序列 (数据目录/数据库/JS 引擎/HTTP 栈/平台钩子), 逐项手工注册
+// 与桌面端入口同一套启动序列 (数据目录/数据库/JS 引擎/HTTP 栈/平台钩子), 逐项手工注册
 // 必漏 (TVBox 取数横跨 files 目录、Room、QuickJS、OkHttp 与平台 provider)。
 // provider 注册幂等但不重复执行: booted 门保持单次 (重复注册会互相覆盖实现)。
 package io.legado.desktop.help.tvbox
@@ -21,7 +21,8 @@ object TvBoxTestRuntime {
     fun bootstrap() {
         if (booted) return
         booted = true
-        System.setProperty("java.awt.headless", "true")
+        // 不设 java.awt.headless: 单测 JVM 保持 headful 才与桌面 App 实况一致, 且同 JVM 的
+        // WebView2 可见窗口用例会被 headless 破坏; 真正的无头入口由 ServerMode 自行设置。
         registerJvmDebugState(true)
         DesktopCore.initRuntimeEnvironment(dataRoot, null)
         DesktopCore.registerCoreProviders()

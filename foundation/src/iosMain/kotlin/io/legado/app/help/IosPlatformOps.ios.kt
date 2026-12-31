@@ -14,11 +14,11 @@ import platform.UIKit.UIWindow
 /**
  * 用系统浏览器打开外部链接 (对照 desktop browseUrl)。
  *
- * url 先经 [canonicalizeUri] 做 RFC 3986 逐段合法化: NSURL 解析器对空格/非 ASCII/裸 `%`
- * 这类段内非法字符直接返回 nil, 不合法化就会“点了没反应”。
+ * iOS 18 SDK 起同步 `UIApplication.openURL(_:)` 恒返回 false 且不打开 (Apple SDK 18
+ * release notes 125695759), 统一走带 completionHandler 的异步版。
  */
 fun openURL(url: String) {
-    NSURL.URLWithString(url.canonicalizeUri())?.let { UIApplication.sharedApplication().openURL(it) }
+    openURLIfPossible(url) {}
 }
 
 /**
@@ -57,7 +57,7 @@ fun readFromClipboard(): String? {
  * 获取最顶层 [UIViewController]: 从 keyWindow.rootViewController
  * 遍历 presentedViewController 链取最顶层的 vc。
  *
- * 供 [IosToaster] / [IosFilePicker] 等需 present 的组件共用 (避免各自重复实现)。
+ * 供 [IosFilePicker] 等需 present 的组件共用 (避免各自重复实现)。
  * 拿不到 keyWindow/rootVc 时返回 null, 调用方自行降级。
  */
 fun topMostViewController(): UIViewController? {

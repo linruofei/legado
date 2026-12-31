@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.util.DisplayMetrics
 import androidx.annotation.ColorRes
 import androidx.annotation.Keep
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.graphics.toColorInt
 import io.legado.app.App
 import io.legado.app.R
@@ -68,28 +67,13 @@ object ThemeConfig {
         )
 
     fun applyDayNight(context: Context) {
-        initNightMode()
         applyTheme(context)
         // 图集昼夜切换: 列表由 BookCoverShared 记忆化缓存按 isNightTheme 惰性取, 无需手动刷
         postEvent(EventBus.RECREATE, "")
     }
 
     fun applyDayNightInit(context: Context) {
-        initNightMode()
         applyTheme(context)
-    }
-
-    private fun initNightMode(): Boolean {
-        val targetMode = if (AppConfig.isNightTheme) {
-            AppCompatDelegate.MODE_NIGHT_YES
-        } else {
-            AppCompatDelegate.MODE_NIGHT_NO
-        }
-        if (AppCompatDelegate.getDefaultNightMode() != targetMode) {
-            AppCompatDelegate.setDefaultNightMode(targetMode)
-            return true
-        }
-        return false
     }
 
     /**
@@ -102,6 +86,11 @@ object ThemeConfig {
         }
 
         val isNight = AppConfig.isNightTheme
+        // 莫奈取色开启时主题色取壁纸派生色层, 用户主题色八键不被改写
+        MonetColorPalette.readOrNull(isNight)?.let { (accent, background, bBackground) ->
+            ThemeStore.saveTheme(background, accent, background, bBackground)
+            return@with
+        }
         val accentKey = if (isNight) PreferKey.cNAccent else PreferKey.cAccent
         val bgKey = if (isNight) PreferKey.cNBackground else PreferKey.cBackground
         val bbgKey = if (isNight) PreferKey.cNBBackground else PreferKey.cBBackground

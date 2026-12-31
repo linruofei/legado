@@ -97,15 +97,23 @@ object WebBook {
         isSearch: Boolean = true,
         onUrlResolved: ((AnalyzeUrlCore) -> Unit)? = null,
         selectedOptions: Map<String, String>? = null,
+        optionSelections: Map<String, ExploreOptionSelection>? = null,
+        /** 搜索已选标签值; 仅搜索路径注入, 未传时按空数组注入。 */
+        tags: List<String?>? = null,
         pluginFilters: PluginFilterSession? = null,
         nextPageUrl: String? = null,
+        /** 主模板第 1 页: 声明变化时按本次解析出的有效默认继续请求，而不是把整轮停住。 */
+        allowFreshInvalidatedOptions: Boolean = false,
+        /** 登录检查后的响应，与列表规则使用同一份地址和正文。 */
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): BookListPage {
         // 插件虚拟源无规则可解析, 命中即转交委派 (搜索走 isSearch=true, 发现走 isSearch=false;
         // 发现路径的 key 即 exploreUrl 分类的 url 段, 交委派自行分派取数面;
         // pluginFilters 是页面会话筛选实例, 两条路径均透传)
         PluginSourceDelegates.resolve(bookSource)?.let { delegate ->
-            return if (isSearch) delegate.getBookListAwait(bookSource, key, page ?: 1, pluginFilters)
-            else delegate.getExploreAwait(bookSource, key, page ?: 1, pluginFilters)
+            val page = if (isSearch) delegate.getBookListAwait(bookSource, key, page ?: 1, pluginFilters)
+                else delegate.getExploreAwait(bookSource, key, page ?: 1, pluginFilters)
+            return page.distinctByBookUrl()
         }
         var url = key
         if (isSearch) {
@@ -118,6 +126,7 @@ object WebBook {
         val variables = buildMap<AppConst.JsVarName, Any> {
             if (isSearch) put(AppConst.JsVarName.KEY, key)
             if (page != null) put(AppConst.JsVarName.PAGE, page)
+            if (isSearch) put(AppConst.JsVarName.TAGS, tags ?: emptyList<String?>())
         }
         val analyzeUrl = AnalyzeUrlFactories.create(
             rawUrl = url,
@@ -126,10 +135,15 @@ object WebBook {
             ruleData = ruleData,
             coroutineContext = currentCoroutineContext(),
             selectedOptions = selectedOptions,
+            optionSelections = optionSelections,
             variables = variables
         )
         onUrlResolved?.invoke(analyzeUrl)
+        if (analyzeUrl.optionSelectionsInvalidated && !allowFreshInvalidatedOptions) {
+            throw ExploreOptionSelectionInvalidatedException()
+        }
         val res = checkLogin(analyzeUrl, bookSource)
+        onResponse?.invoke(res)
         return BookList.analyzeBookList(
             bookSource = bookSource,
             ruleData = ruleData,
@@ -140,7 +154,7 @@ object WebBook {
             isRedirect = checkRedirect(bookSource, res),
             filter = filter,
             shouldBreak = shouldBreak,
-        )
+        ).distinctByBookUrl()
     }
 
     /**
@@ -320,7 +334,8 @@ object WebBook {
         book: Book,
         bookChapter: BookChapter,
         nextChapterUrl: String? = null,
-        needSave: Boolean = true
+        needSave: Boolean = true,
+        saveTitleOnly: Boolean = false,
     ): String {
         PluginSourceDelegates.resolve(bookSource)?.let {
             return it.getContentAwait(bookSource, book, bookChapter)
@@ -343,7 +358,8 @@ object WebBook {
                 redirectUrl = chapterUrl,
                 body = book.tocHtml,
                 nextChapterUrl = nextChapterUrl,
-                needSave = needSave
+                needSave = needSave,
+                saveTitleOnly = saveTitleOnly,
             )
         } else {
             val analyzeUrl = AnalyzeUrlFactories.create(
@@ -364,7 +380,8 @@ object WebBook {
                 redirectUrl = res.url,
                 body = res.body,
                 nextChapterUrl = nextChapterUrl,
-                needSave = needSave
+                needSave = needSave,
+                saveTitleOnly = saveTitleOnly,
             )
         }
     }
@@ -475,7 +492,7 @@ object WebBook {
         }
         analyzeRule.setContent("")
         val res = analyzeRule.evalJS(countRule)
-        BookReview.analyzeReviewCount(bookSource, res)
+        BookReview.analyzeReviewCount(bookSource, res, currentCoroutineContext())
     }.onFailure {
         currentCoroutineContext().ensureActive()
     }

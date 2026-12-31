@@ -28,10 +28,16 @@
 // CPF 渲染控制器接口 (与 @cpf-kmp-cmp/compose 的 libcompose_arkui_utils.so 声明结构一致)。
 // 本文件是 .d.ts, ArkTS 禁止 TS 文件 import .ets/.d.ets, 而 @cpf-kmp-cmp/compose 入口是 Index.d.ets,
 // 其 libcompose_arkui_utils.so 又只在该包自身 oh_modules 内可解析, 故就地声明同形接口 (结构类型兼容)。
+export interface LifecycleLimitHandle {
+  dispose(): void;
+}
+
 export interface ArkUIViewController {
   onPageShow(): void;
 
   onPageHide(): void;
+
+  acquireLifecycleLimit(maxState: 2 | 3): LifecycleLimitHandle;
 
   onSurfaceShow(): void;
 
@@ -40,6 +46,8 @@ export interface ArkUIViewController {
   onBackPress(): boolean;
 
   setParentScrollBridge(scroller: Object): void;
+
+  setNestedScrollInterop(interop: object | undefined): void;
 
   /** 外层可滚动容器 onScrollFrameBegin 同步钩子, 返回 Compose 消费的 vp 偏移。 */
   consumeOuterScroll(offsetVp: number, sourceInt: number): number;
@@ -247,6 +255,28 @@ export interface LegadoNativeBridge {
   registerImageCallback(callback: (json: string, bytes: ArrayBuffer | undefined) => void): void;
 
   /**
+   * 注册 PDF 回调 (KMP → ArkTS 跨线程 dispatch, @hms.officeservice.pdfservice 操作)。
+   *
+   * 与 registerFilePickerCallback 同款源代次通道: C++ 侧 RegisterTsfnWithGen 创建 per-代次
+   * tsfn, 并通过 @CName legado_register_pdf_gen_fn 把 dispatch 函数指针 (json+代次+请求 id)
+   * 注入 Kotlin; 返回本次注册代次, ArkTS 可据此判断注册成功 (>0)。旧代次请求在 C++ 层
+   * 按该请求失败回执, 不会投到新通道。此后 KMP 调用 OhosNativeBridge.invokePdfSync 时,
+   * JSON 请求带当前代次跨线程 dispatch 到此 [callback], 由 ArkTS PdfBridgeHandler 调
+   * PDFKit (loadDocument/getPage/getAreaPixelMap)。处理完成后通过 [pdfCallback]
+   * 回送结果给 Kotlin。
+   *
+   * @param callback 接收 json (gen 通道单 JSON 参, 请求面无大字节): 请求 JSON
+   *   `{ requestId, action, payload }`:
+   *   - action='openDocument':  payload=`{ path }` → loadDocument, 回送 `{ ok, pageCount }`
+   *     或 `{ ok:false, error, parseResult }`
+   *   - action='renderPage':    payload=`{ index, width }` → getAreaPixelMap + JPEG 打包,
+   *     回送 `{ ok, width, height }` + JPEG 字节 (pdfCallback 第三参)
+   *   - action='closeDocument': 回送 `{ ok }`
+   * @returns 本次注册代次 (创建通道失败时 napi 抛错, 不会返回)
+   */
+  registerPdfCallback(callback: (json: string) => void): number;
+
+  /**
    * 注册 Media 回调 (KMP → ArkTS 跨线程 dispatch, AVPlayer 命令)。
    *
    * C++ 侧创建 napi_threadsafe_function 包装 [callback], 并通过 @CName legado_register_media_fn
@@ -279,6 +309,19 @@ export interface LegadoNativeBridge {
    * @param body 数据面裸字节 (encode 的 packed 图片; 无字节面时可省略)
    */
   imageCallback(requestId: number, result: string, body?: ArrayBuffer): void;
+
+  /**
+   * PDF 操作结果回调 (ArkTS → Kotlin, 混合协议)。
+   *
+   * ArkTS 侧处理完 openDocument/renderPage/closeDocument 后, 通过此方法把结果
+   * 回送给 Kotlin, 唤醒 OhosNativeBridge.invokePdfSync 中阻塞的 CompletableDeferred。
+   *
+   * @param requestId 请求 ID (与 invokePdfSync 生成的 requestId 对应)
+   * @param result 控制面结果 JSON, 如 `{ ok: true, pageCount: 10 }` 或 `{ ok: false, error: '...' }`
+   *   (renderPage 成功为 `{ ok: true, width, height }`, JPEG 字节走 [body] 裸参)
+   * @param body 数据面裸字节 (renderPage 的 JPEG; 无字节面时可省略)
+   */
+  pdfCallback(requestId: number, result: string, body?: ArrayBuffer): void;
 
   /**
    * Media 事件回调 (ArkTS → Kotlin)。
@@ -358,53 +401,14 @@ export interface LegadoNativeBridge {
    */
   cryptoCallback(requestId: number, result: string): void;
 
-  // ===== Http tsfn 回调注册 + ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image/Crypto 模式) =====
-
-  /**
-   * 注册 Http 回调 (KMP → ArkTS 跨线程 dispatch, HTTP 请求, 混合协议)。
-   *
-   * C++ 侧创建 napi_threadsafe_function 包装 [callback], 并通过 @CName legado_register_http_fn
-   * 把 dispatch 函数指针注入 Kotlin OhosNativeBridge.httpTsfn。此后 KMP 调用
-   * OhosNativeBridge.invokeHttpSync 时, JSON 请求跨线程 dispatch 到此 [callback],
-   * 由 ArkTS 调 @ohos.net.http (http.createHttp().request)。
-   * 处理完成后通过 [httpCallback] 回送结果给 Kotlin。
-   *
-   * # 混合协议 (KP9+, 同 WebView 桥思路)
-   * 请求 body 字节由 C++ 用 napi external ArrayBuffer 零拷贝包装, 作为第二参数 [body] 传入
-   * (无 body 时为 undefined); 控制面小字段 (url/method/headers/超时/代理) 留在 JSON。
-   *
-   * @param callback 接收 (json, body?): json 为请求 JSON `{ requestId, action, payload }`:
-   *   - action='execute': payload=`{ url, method, headers, contentType?, timeoutMs }` (不含 body)
-   *                       + body=请求体 ArrayBuffer → http.createHttp().request(url, options, cb),
-   *                       回送 HttpResponsePayload (控制面) + 响应 body (httpCallback 第三参)
-   *   - action='cancel':  payload=空 → 销毁对应 httpRequest, 回送 `{ ok: true }`
-   */
-  registerHttpCallback(callback: (json: string, body: ArrayBuffer | undefined) => void): void;
-
-  /**
-   * Http 请求结果回调 (ArkTS → Kotlin, 混合协议)。
-   *
-   * ArkTS 侧处理完 execute/cancel 后, 通过此方法把结果
-   * 回送给 Kotlin, 唤醒 OhosNativeBridge.invokeHttpSync 中阻塞的 CompletableDeferred。
-   *
-   * @param requestId 请求 ID (与 invokeHttpSync 生成的 requestId 对应)
-   * @param result 控制面结果 JSON:
-   *   - execute 成功: `{ ok: true, code: <int>, message: '<string>', headers: [...] }`
-   *     (响应 body 走 [body] 裸参, 不经 base64)
-   *   - 失败: `{ ok: false, error: '<string>' }`
-   *   - cancel: `{ ok: true }`
-   * @param body 数据面响应 body 裸字节 (二进制保真; 无 body 时可省略)
-   */
-  httpCallback(requestId: number, result: string, body?: ArrayBuffer): void;
-
   /**
    * 统一平台事件推送 (ArkTS → Kotlin 单向, 单通道复用)。
    *
    * C++ 侧经 dlsym("legado_platform_event") 转发到 Kotlin OhosNativeBridge.onPlatformEvent,
-   * 由 OhosPlatformEventChannel 按 type 分发 (httpProgress → OhosDownloadProgressEvents,
-   * lifecycle → OhosAppLifecycle)。事件方向恒为 ArkTS → Kotlin, 无 tsfn。
+   * 由 OhosPlatformEventChannel 按 type 分发 (lifecycle → OhosAppLifecycle,
+   * colorMode → NativeSystemTheme 等)。事件方向恒为 ArkTS → Kotlin, 无 tsfn。
    *
-   * @param event 事件 JSON `{ type: 'httpProgress' | 'lifecycle' | ... | 'notificationAction' | 'continuousTaskCancel', ... }`
+   * @param event 事件 JSON `{ type: 'lifecycle' | 'colorMode' | ... | 'notificationAction' | 'continuousTaskCancel', ... }`
    */
   platformEvent(event: string): void;
 

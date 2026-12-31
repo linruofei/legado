@@ -10,6 +10,7 @@ import io.legado.app.help.AppWebDav.exportWebDav
 import io.legado.app.help.AppWebDav.upBgs
 import io.legado.app.help.AppWebDav.upConfig
 import io.legado.app.help.i18n.androidAppString
+import io.legado.app.help.storage.RestoreMode
 import io.legado.app.help.storage.RestoreShared
 import io.legado.app.lib.webdav.Authorization
 import io.legado.app.lib.webdav.WebDav
@@ -19,6 +20,7 @@ import io.legado.app.lib.webdav.upload
 import io.legado.app.model.remote.RemoteBookWebDav
 import io.legado.app.utils.isNetworkAvailable
 import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
@@ -94,20 +96,22 @@ object AppWebDav {
     suspend fun upConfig() {
         // 先清空 Android 专属状态 (与原实现一致)
         defaultBookWebDav = null
-        kotlin.runCatching {
+        try {
             // 委托 shared 完成 WebDav 认证 + 目录创建
             AppWebDavShared.upConfig()
-        }.onFailure {
-            currentCoroutineContext().ensureActive()
-            if (it is WebDavException) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (e is WebDavException) {
                 App.instance.toastOnUi(androidAppString("webdav_application_authorization_error"))
             }
-            AppLog.put("WebDav upConfig 失败\n${it.localizedMessage}", it)
+            AppLog.put("WebDav upConfig 失败\n${e.localizedMessage}", e)
         }
         // shared 成功后, 若有认证信息则初始化 RemoteBookWebDav (Android 专属)
         AppWebDavShared.authorization?.let { auth ->
             val rootBooksUrl = "${rootWebDavUrl}books/"
-            defaultBookWebDav = RemoteBookWebDav(rootBooksUrl, auth)
+            // 该实例长生命周期存活于整个进程: 必须带默认配置 provider, 否则改密码后它一直用旧密码
+            defaultBookWebDav = RemoteBookWebDav(rootBooksUrl, auth, authProvider = AppWebDavShared.authProvider)
         }
     }
 
@@ -120,7 +124,8 @@ object AppWebDav {
      * 与本地恢复、桌面端同一条核心路径; Android 专属钩子经 BackupRestoreHooks 注入。
      */
     @Throws(WebDavException::class)
-    suspend fun restoreWebDav(name: String) = AppWebDavShared.restoreWebDav(name)
+    suspend fun restoreWebDav(name: String, mode: RestoreMode = RestoreMode.MERGE) =
+        AppWebDavShared.restoreWebDav(name, mode)
 
     suspend fun hasBackUp(backUpName: String): Boolean = AppWebDavShared.hasBackUp(backUpName)
 
@@ -165,7 +170,8 @@ object AppWebDav {
             AppWebDavShared.authorization?.let {
                 // 如果导出的本地文件存在,开始上传
                 val putUrl = exportsWebDavUrl + fileName
-                WebDav(putUrl, it).upload(byteArray, "text/plain")
+                // 导出目录属于默认配置: 实际发送按当前配置快照取凭据
+                WebDav(putUrl, it, AppWebDavShared.authProvider).upload(byteArray, "text/plain")
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -179,7 +185,8 @@ object AppWebDav {
             AppWebDavShared.authorization?.let {
                 // 如果导出的本地文件存在,开始上传
                 val putUrl = exportsWebDavUrl + fileName
-                WebDav(putUrl, it).upload(uri, "text/plain")
+                // 导出目录属于默认配置: 实际发送按当前配置快照取凭据
+                WebDav(putUrl, it, AppWebDavShared.authProvider).upload(uri, "text/plain")
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()

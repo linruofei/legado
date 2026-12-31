@@ -24,7 +24,7 @@ import io.legado.app.help.http.addHeaders
 import io.legado.app.help.http.cookieJarHeader
 import io.legado.app.help.http.get
 import io.legado.app.help.http.mergeCookies
-import io.legado.app.help.http.newCallResponse
+import io.legado.app.help.http.newCallConsume
 import io.legado.app.help.http.newCallStrResponse
 import io.legado.app.help.http.postForm
 import io.legado.app.help.http.postJson
@@ -32,13 +32,21 @@ import io.legado.app.help.http.postMultipart
 import io.legado.app.help.http.tagKmp
 import io.legado.app.help.http.toKmpMediaType
 import io.legado.app.help.http.toKmpRequestBody
+import io.legado.app.help.http.withSourceRequestTimeout
 import io.legado.app.help.source.SourceCacheProviders
 import io.legado.app.help.source.SourceDebugLoggers
 import io.legado.app.help.source.SourceNetworkProviders
 import io.legado.app.help.source.getShareScope
 import io.legado.app.model.script.buildScriptBindings
 import io.legado.app.model.script.evalUserScript
+import io.legado.app.model.webBook.ExploreOption
+import io.legado.app.model.webBook.ExploreOptionSelection
+import io.legado.app.model.webBook.ExploreOptionResolution
+import io.legado.app.model.webBook.scanExploreOptionsSegments
+import io.legado.app.model.webBook.ExploreOptionSegment
 import io.legado.app.model.webBook.replaceExploreOptionsInUrl
+import io.legado.app.model.webBook.replaceExploreOptionsWithSelection
+import io.legado.app.model.webBook.resolveExploreOptionSelections
 import io.legado.app.utils.InputStream
 import io.legado.app.utils.MimeBase64Decoder
 import io.legado.app.utils.NetworkUtils
@@ -90,7 +98,9 @@ open class AnalyzeUrlCore(
     hasLoginHeader: Boolean = true,
     private val selectedOptions: Map<String, String>? = null,
     /** 额外注入到 evalJS 作用域的键值对，例如 key、page */
-    private val variables: Map<AppConst.JsVarName, Any>? = null
+    private val variables: Map<AppConst.JsVarName, Any>? = null,
+    /** 同名参数共享的原始选择；非空时优先于 [selectedOptions] 的最终文本 */
+    private val optionSelections: Map<String, ExploreOptionSelection>? = null
 ) : JsExtensionsCommon {
 
     private var tmpUrl = rawUrl
@@ -102,6 +112,12 @@ open class AnalyzeUrlCore(
     var ruleUrl = ""
         protected set
     var url: String = ""
+
+    /** 本次真实声明 (已按选择校验) 与有效原始选择, 供调用方在取数前发布。 */
+    var resolvedExploreOptions: List<ExploreOption> = emptyList()
+        private set
+    var optionSelectionsInvalidated: Boolean = false
+        private set
     val headerMap = LinkedHashMap<String, String>()
     var urlNoQuery: String = ""
     var encodedParams: String? = null
@@ -156,14 +172,33 @@ open class AnalyzeUrlCore(
         //执行@js,<js></js>
         analyzeJs()
         ruleUrl = tmpUrl
-        //替换参数
-        tmpUrl = replaceKeyPageJs(replaceDynamicOptions(tmpUrl))
+        val segments = scanExploreOptionsSegments(ruleUrl)
+        val resolution = resolveExploreOptionSelections(
+            segments.map { it.option }.distinctBy { it.name },
+            optionSelections,
+        )
+        resolvedExploreOptions = resolution.options
+        optionSelectionsInvalidated = resolution.selectionInvalidated
+        //替换参数: 复用同一次扫描的段边界，不再从每个声明重扫全文。
+        tmpUrl = replaceKeyPageJs(replaceDynamicOptions(tmpUrl, resolution, segments))
         //处理URL
         analyzeUrl()
     }
 
-    private fun replaceDynamicOptions(curRuleUrl: String): String =
-        replaceExploreOptionsInUrl(curRuleUrl) { name -> selectedOptions?.get(name) }
+    private fun replaceDynamicOptions(
+        curRuleUrl: String,
+        resolution: ExploreOptionResolution,
+        segments: List<ExploreOptionSegment>,
+    ): String {
+        if (optionSelections == null) {
+            return replaceExploreOptionsInUrl(curRuleUrl) { name ->
+                selectedOptions?.get(name)
+            }
+        }
+        return replaceExploreOptionsWithSelection(curRuleUrl, segments) { name ->
+            resolution.selections[name]
+        }
+    }
 
     /**
      * 执行@js,<js></js>
@@ -227,7 +262,7 @@ open class AnalyzeUrlCore(
             // 对齐原版 GSONStrict.fromJsonObject<UrlOption>(...) ?: GSON.fromJsonObject<UrlOption>(...) 双栈语义:
             // 严格解析失败则降级到宽松 (流式状态机容错单引号及非标语法, 并记录格式不规范日志)
             option = decodeWithFallbackOrNull(UrlOptionSerializer, urlOptionStr) {
-                SourceDebugLoggers.impl?.log("链接参数 JSON 格式不规范，请改为规范格式")
+                SourceDebugLoggers.log(coroutineContext, "链接参数 JSON 格式不规范，请改为规范格式")
             }
             option?.let { opt ->
                 opt.headers?.forEach { (k, v) -> headerMap[k] = v.toString() }
@@ -291,7 +326,7 @@ open class AnalyzeUrlCore(
 
     fun put(key: String, value: String): String {
         if (key == "bookName" || key == "title") {
-            SourceDebugLoggers.impl?.log("≡变量 $key 在特定情况下会被覆盖，建议使用其他键名")
+            SourceDebugLoggers.log(coroutineContext, "≡变量 $key 在特定情况下会被覆盖，建议使用其他键名")
         }
         chapter?.putVariable(key, value)
             ?: ruleData?.putVariable(key, value)
@@ -315,16 +350,11 @@ open class AnalyzeUrlCore(
         allowWebView: Boolean = true,
     ): StrResponse {
         getByteArrayIfDataUri()?.let { return StrResponse(url, it.toHexString()) }
-        concurrentRateLimiter.withLimit {
-            setCookie()
-            try {
-                return if (option?.useWebView == true && allowWebView) {
-                    getWebViewResponse(jsStr, sourceRegex)
-                } else {
-                    getOkHttpStrResponse()
-                }
-            } finally {
-                saveCookie()
+        return withSourceRequest {
+            if (option?.useWebView == true && allowWebView) {
+                getWebViewResponse(jsStr, sourceRegex)
+            } else {
+                getOkHttpStrResponse()
             }
         }
     }
@@ -417,30 +447,46 @@ open class AnalyzeUrlCore(
     /**
      * 访问网站,返回Response
      */
-    suspend fun getResponseAwait(): KmpResponse = concurrentRateLimiter.withLimit {
-        setCookie()
-        try {
-            getClient().newCallResponse(option?.retry ?: 0) {
+    suspend fun getResponseAwait(): KmpResponse = sourceResponseCall { it }
+
+    private suspend fun <T> sourceResponseCall(consume: (KmpResponse) -> T): T =
+        withSourceRequest {
+            getClient().newCallConsume(option?.retry ?: 0, {
                 addHeaders(headerMap)
                 tagKmp(String::class, rawUrl)
                 configureRequest()
-            }
-        } finally {
-            saveCookie()
+            }, consume)
         }
-    }
+
+    private suspend fun <T> withSourceRequest(block: suspend () -> T): T =
+        concurrentRateLimiter.withLimit {
+            withSourceOperationTimeout {
+                setCookie()
+                try {
+                    block()
+                } finally {
+                    saveCookie()
+                }
+            }
+        }
+
+    /**
+     * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..timeLimit 内则保留,
+     * 未设/0(不限)/超上限收口为 timeLimit (15s)。
+     */
+    private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T =
+        withSourceRequestTimeout(callTimeout?.takeIf { it in 1..timeLimit } ?: timeLimit, block)
 
     private fun getClient(): KmpHttpClient {
         val client = OkHttpProxyClientProviders.get().getProxyClient(proxy)
         if (readTimeout == null && callTimeout == null) return client
         return client.newBuilder().apply {
-            // OkHttp 5.3.2 提供 KotlinDuration 重载 (kotlin.time.Duration), commonMain 可见,
-            // 替代原 readTimeout(Long, TimeUnit.MILLISECONDS) / callTimeout(Long, TimeUnit.MILLISECONDS) JVM-only API
+            // call 整体上限收口到书源操作上限 timeLimit; 显式 callTimeout 更短则保留
             readTimeout?.let {
                 readTimeout(it.milliseconds)
-                callTimeout((max(timeLimit, it) * 2).milliseconds)
+                callTimeout(timeLimit.milliseconds)
             }
-            callTimeout?.let { callTimeout(it.milliseconds) }
+            callTimeout?.let { callTimeout(it.coerceAtMost(timeLimit).milliseconds) }
         }.build()
     }
 
@@ -457,17 +503,8 @@ open class AnalyzeUrlCore(
     /**
      * 访问网站,返回ByteArray
      */
-    suspend fun getByteArrayAwait(): ByteArray = getByteArrayIfDataUri() ?: run {
-        // KP4 修复: commonMain 没有 kotlin.io.use 扩展函数 (JVM-only),
-        // 用 try-finally 替代 getResponseAwait().use { ... } 保证 response 关闭。
-        // 原 okio.Buffer().use { source.readAll(it); it.readByteArray() } 等价于 ResponseBody.bytes(),
-        // 改用 body.bytes() 避免在 commonMain 直接 import okio.Buffer (iOS/鸿蒙无 okio native variant)
-        val response = getResponseAwait()
-        try {
-            response.body.bytes()
-        } finally {
-            response.close()
-        }
+    suspend fun getByteArrayAwait(): ByteArray = getByteArrayIfDataUri() ?: sourceResponseCall { response ->
+        response.body.bytes().also { response.close() }
     }
 
     fun getByteArray(): ByteArray = runBlockingInScope(coroutineContext) { getByteArrayAwait() }
@@ -484,22 +521,24 @@ open class AnalyzeUrlCore(
      * 上传文件
      */
     suspend fun upload(fileName: String, file: Any, contentType: String): StrResponse {
-        return OkHttpProxyClientProviders.get().getProxyClient(proxy).newCallStrResponse(option?.retry ?: 0) {
-            url(urlNoQuery)
-            // 对齐原版 GSON.fromJsonObject<HashMap<String, Any>>(option?.body).getOrNull()!! 的 fail-loud:
-            // body 缺失/格式错时直接抛，让书源作者立刻发现，不能静默丢参数发出空表单。
-            @Suppress("UNCHECKED_CAST")
-            val bodyMap = (decodeAnyMapOrNull(option?.body)
-                ?: throw NoStackTraceException(
-                    "上传规则 body 解析失败, 需为 JSON 对象: ${option?.body?.take(120) ?: "null"}"
-                )) as MutableMap<String, Any>
-            bodyMap.forEach { (k, v) ->
-                if (v.toString() == "fileRequest") {
-                    bodyMap[k] =
-                        mapOf("fileName" to fileName, "file" to file, "contentType" to contentType)
+        return withSourceOperationTimeout {
+            OkHttpProxyClientProviders.get().getProxyClient(proxy).newCallStrResponse(option?.retry ?: 0) {
+                url(urlNoQuery)
+                // 对齐原版 GSON.fromJsonObject<HashMap<String, Any>>(option?.body).getOrNull()!! 的 fail-loud:
+                // body 缺失/格式错时直接抛，让书源作者立刻发现，不能静默丢参数发出空表单。
+                @Suppress("UNCHECKED_CAST")
+                val bodyMap = (decodeAnyMapOrNull(option?.body)
+                    ?: throw NoStackTraceException(
+                        "上传规则 body 解析失败, 需为 JSON 对象: ${option?.body?.take(120) ?: "null"}"
+                    )) as MutableMap<String, Any>
+                bodyMap.forEach { (k, v) ->
+                    if (v.toString() == "fileRequest") {
+                        bodyMap[k] =
+                            mapOf("fileName" to fileName, "file" to file, "contentType" to contentType)
+                    }
                 }
+                postMultipart(type, bodyMap)
             }
-            postMultipart(type, bodyMap)
         }
     }
 

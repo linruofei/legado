@@ -97,6 +97,7 @@
     <string name="speak_engine">Speak Engine</string>
     <string name="sys_tts_config">System tts Settings</string>
     <string name="sys_tts_config_summary">Open the system tts settings interface</string>
+    <string name="cannot_open_system_tts_settings">Unable to open system TTS settings</string>
     <string name="chapter_list">Chapters</string>
     <string name="bookmark">Bookmarks</string>
     <string name="export">Export</string>
@@ -187,6 +188,7 @@
     <string name="enable_selection">Enable selected</string>
     <string name="disable_selection">Disable selected</string>
     <string name="selection_to_top">Selection To Top</string>
+    <string name="selection_unpin">Unpin Selected</string>
     <string name="selection_to_bottom">Selection To Bottom</string>
     <string name="export_selection">Export selected</string>
     <string name="book_info">Book information</string>
@@ -241,6 +243,25 @@
     <string name="publish_lyric_summary">Push the current lyric line to the now-playing title (car display / Bluetooth / lock screen); it replaces the chapter name</string>
     <string name="audio_energy_glow_title">Dynamic text glow</string>
     <string name="audio_edge_glow_title">Edge glow</string>
+    <string name="audio_lyric_overlay">Lyrics overlay</string>
+    <string name="audio_pick_lrc">Choose lyric file</string>
+    <string name="audio_lyric_overlay_style">Lyrics appearance</string>
+    <string name="audio_lyric_overlay_enable">Turn on lyrics overlay</string>
+    <string name="audio_lyric_overlay_disable">Turn off lyrics overlay</string>
+    <string name="audio_lyric_overlay_no_sync">No synced lyrics</string>
+    <string name="audio_lyric_overlay_permission_toast">Allow display over other apps from the audio page to turn on the lyrics overlay</string>
+    <string name="audio_lyric_overlay_permission_rationale">The lyrics overlay needs permission to display over other apps</string>
+    <string name="audio_lyric_overlay_text_mode">Content</string>
+    <string name="audio_lyric_overlay_bilingual">Original and translation</string>
+    <string name="audio_lyric_overlay_original_only">Original only</string>
+    <string name="audio_lyric_overlay_translation_preferred">Prefer translation</string>
+    <string name="audio_lyric_overlay_show_next_line">Show next line</string>
+    <string name="audio_lyric_overlay_width">Width %1$d dp</string>
+    <string name="audio_lyric_overlay_font_size">Font size %1$d sp</string>
+    <string name="audio_lyric_overlay_background_alpha">Background opacity %1$d%</string>
+    <string name="audio_lyric_overlay_text_color">Text color</string>
+    <string name="audio_lyric_overlay_pip_size">Picture-in-picture size is controlled by the system</string>
+    <string name="audio_lyric_overlay_system_style">The system draws the lyrics component; only the displayed content can be chosen here</string>
     <string name="all_source">All Sources</string>
     <string name="precision_search">Precise search</string>
     <string name="screen">Filter</string>
@@ -301,6 +322,7 @@
     <string name="custom_export">Custom Export</string>
     <string name="filter_book_type">Filter by Type</string>
     <string name="import_file_name">Imported-file name</string>
+    <string name="import_media_dir">Import media/comic folder</string>
     <string name="local_book">Local books</string>
     <string name="menu_download_after">Download the chapter after</string>
     <string name="menu_download_all">Download all chapter</string>
@@ -325,11 +347,29 @@
     <string name="auto_check_new_backup_t">Auto check for new backup</string>
     <string name="only_latest_backup_s">Local backup keeps only the latest backup file</string>
     <string name="only_latest_backup_t">Keep only the latest backup</string>
+    <string name="webdav_max_backup_count_t">Backups to keep</string>
+    <string name="webdav_max_backup_count_keep">Keep %1$d backups</string>
     <string name="restore">Restore</string>
     <string name="restore_ignore">Bypass list</string>
     <string name="restore_ignore_summary">Ignore some contents while restoring</string>
+    <string name="backup_content">Backup contents</string>
+    <string name="backup_content_all">All</string>
+    <string name="backup_content_selected">%1$d/%2$d selected</string>
+    <string name="backup_category_bookshelf">Bookshelf and groups</string>
+    <string name="backup_category_bookmark">Bookmarks and highlights</string>
+    <string name="backup_category_read_record">Reading records</string>
+    <string name="backup_category_book_source">Book sources</string>
+    <string name="backup_category_rules">Replacement and auxiliary rules</string>
+    <string name="backup_category_search_history">Search history</string>
+    <string name="backup_category_settings">App and reading settings</string>
+    <string name="backup_category_images">Background and cover images</string>
     <string name="restore_summary">Restore from WebDAV first, Restore form the local backup on long click</string>
     <string name="select_restore_file">Select restore file</string>
+    <string name="restore_mode_title">Restore mode</string>
+    <string name="restore_mode_merge">Merge restore</string>
+    <string name="restore_mode_merge_summary">Merge backup data and keep items that exist only on this device</string>
+    <string name="restore_mode_overwrite">Overwrite restore (delete local extras)</string>
+    <string name="restore_mode_overwrite_summary">Overwrite matching items with the backup and delete online books, WebDav file books, groups and rules that exist locally but not in the backup (pure local books are kept)</string>
     <string name="set_local_password">Setting the local password</string>
     <string name="set_local_password_summary">The local password is used to encrypt and decrypt the sensitive information of the backup, if you need to synchronize between different devices, the local password should be the same.</string>
     <string name="web_dav_account">WebDav account</string>
@@ -343,10 +383,11 @@
     <string name="web_service_wake_lock">WebService Wake up Lock</string>
     <string name="web_service_wake_lock_summary">The wake-up lock is enabled when the web service is enabled, and some phones will be killed when the wake-up lock is enabled.</string>
     <string name="predictive_back_title">Predictive back gesture</string>
-    <string name="predictive_back_summary">While you swipe back from the screen edge the page follows your finger (Android 14 and later), and the release distance and speed decide whether it returns. Turn it off to decide right at touch-down instead.</string>
+    <string name="predictive_back_summary">Effective on Android 14 and later.</string>
     <string name="user_agent">User agent</string>
     <string name="threads_num_title">Number of concurrent tasks</string>
-    <string name="bitmap_cache_size">bitmap cache size</string>
+    <string name="default_concurrent_rate">Default concurrency rate</string>
+    <string name="default_concurrent_rate_s">Concurrency rate used when a book source has none</string>
     <string name="clear_cache">Clear cache</string>
     <string name="clear_cache_summary">Clear the cache of the downloaded books and fonts</string>
     <string name="clear_webview_data">Clear WebView Data</string>
@@ -355,9 +396,11 @@
     <string name="shrink_database_summary">Reduce the size of the database file</string>
     <string name="auto_check_update">Auto check for updates</string>
     <string name="check_update">Check for Updates</string>
-    <string name="update_to_variant_title">Check update for variant versions</string>
-    <string name="update_to_variant_summary">Check for other signature versions when updating</string>
+    <string name="update_to_variant_title">Update channel</string>
+    <string name="update_to_variant_summary">Look for official or beta releases when checking updates</string>
     <string name="pref_cronet_summary">use Cronet access network</string>
+    <string name="auto_pip_title">Auto PiP</string>
+    <string name="auto_pip_summary">When a video is playing, return to the Home screen to automatically enter PiP</string>
     <string name="server_config">Server Configuration</string>
     <string name="create">Create</string>
     <string name="text_default">Default</string>
@@ -403,6 +446,7 @@
     <string name="customize_day_theme">Customize day theme</string>
     <string name="customize_night_theme">Customize night theme</string>
     <string name="monet_color_extract">Monet color extraction</string>
+    <string name="monet_color_follow_summary">Use wallpaper colors and follow wallpaper changes</string>
     <string name="monet_color_extract_failed">Could not read wallpaper colors</string>
     <string name="dark_theme">Dark mode</string>
     <string name="default_cover">Default cover</string>
@@ -435,7 +479,6 @@
     <string name="bookshelf_px_0">By recent list</string>
     <string name="bookshelf_px_1">By update time</string>
     <string name="bookshelf_px_2">By book title</string>
-    <string name="bookshelf_px_3">By sort manually</string>
     <string name="bookshelf_px_4">Comprehensive</string>
     <string name="bookshelf_px_5">Sort by author</string>
     <string name="theme_list">Theme list</string>
@@ -473,8 +516,6 @@
     <string name="pt_auto_refresh">Auto-refresh</string>
     <string name="click_book_open_read">Open books by type on tap</string>
     <string name="click_book_open_read_summary">Tapping a book in Home, Search or Explore skips the details page and opens the matching screen (video → player, RSS → reader; audio books in Search and Explore → audio player). Long-press still opens details.</string>
-    <string name="media_button_on_exit_title">Headset buttons are always available</string>
-    <string name="media_button_on_exit_summary">Headset buttons are available even exit the app.</string>
     <string name="read_aloud_by_media_button_title">Headset button to start speech</string>
     <string name="read_aloud_by_media_button_summary">Use headset buttons to start speech</string>
     <string name="auto_next_page">Auto scroll</string>
@@ -507,7 +548,6 @@
     <string name="home_manage">Manage sections</string>
     <string name="home_more">More</string>
     <string name="home_tab_empty">No sections in this group, tap + in upper right to add</string>
-    <string name="home_tab_manage">Manage groups</string>
     <string name="my">Me</string>
     <string name="language">Language</string>
     <string name="add_to_text_context_menu_s">Long tap to display Legado·Search in the operation menu</string>
@@ -520,6 +560,8 @@
     <string name="sync_book_progress_t">Synchronous reading progress</string>
     <string name="sync_book_progress_plus_s">Sync cloud progress when re-entering the page (screen off, returning from background, etc.) or when the network becomes available. You will be prompted before syncing new progress.</string>
     <string name="sync_book_progress_plus_t">Sync Enhancement</string>
+    <string name="sync_webdav_books_t">Sync cloud books</string>
+    <string name="sync_webdav_books_s">Automatically import books from the WebDav books folder on startup</string>
     <string name="upload_to_remote">Upload</string>
     <string name="sort_by_size">Sort by size</string>
     <string name="sort_by_time">Sort by time</string>
@@ -750,6 +792,9 @@
     <string name="bookmark_content">Content</string>
     <string name="bookmark_note">Note</string>
     <string name="search_scope">Search scope</string>
+    <string name="search_tags">Tags</string>
+    <string name="search_tags_rule">Search tags (searchTags)</string>
+    <string name="delete_tag">Delete tag %1$s</string>
     <string name="source_variable_tab">Source variable</string>
     <string name="book_variable_tab">Book variable</string>
     <string name="variable_key">Variable name</string>
@@ -758,12 +803,10 @@
     <string name="variable_empty">No variables</string>
     <string name="group_edit">Group editing</string>
     <string name="group_add">Add group</string>
-    <string name="allow_drop_down_refresh">Allow drop-down refresh</string>
     <string name="book_sort_default">Default</string>
     <string name="book_sort_reading_time">By reading time</string>
     <string name="book_sort_update_time">By update time</string>
     <string name="book_sort_name">By name</string>
-    <string name="book_sort_manual">Manual</string>
     <string name="book_sort_comprehensive">Comprehensive</string>
     <string name="book_sort_author">By author</string>
     <string name="txt_toc_rule_edit_name">Name</string>
@@ -1020,7 +1063,6 @@
     <string name="desktop_audio_get_book_source_failed">Failed to get book source on desktop\n%1$s</string>
     <string name="desktop_cookie_set_error">Failed to set cookie on desktop domain=%1$s cookie=%2$s</string>
     <string name="download_jslib_failed">Failed to download jsLib-%1$s</string>
-    <string name="native_book_format_not_supported">Parsing local %1$s books is not supported on this platform yet (pdf/cbz parsers not ported)</string>
     <string name="upload_url_not_configured">Upload URL not configured</string>
     <string name="download_url_rule_not_configured">Download URL rule not configured</string>
     <string name="upload_failed_with_body">Upload failed: %1$s</string>
@@ -1084,7 +1126,7 @@
     <string name="home_tab_delete_confirm">Delete group "%1$s"?</string>
     <string name="home_tab_delete_confirm_with_sections">Group "%1$s" contains %2$d sections, all will be deleted</string>
     <string name="home_manage_for_tab">Manage "%1$s" sections</string>
-    <string name="home_manage_empty">No sections in this group, tap + in upper right to add</string>
+    <string name="home_add_pick_explore">Choose from source explore categories</string>
     <string name="load_default_http_tts_failed">Failed to load default HttpTTS\n%1$s</string>
     <string name="webdav_sync_progress_failed">Failed to sync reading progress to WebDav\n%1$s</string>
     <string name="force_refresh_busy">Refreshing in progress, please wait</string>
@@ -1161,7 +1203,6 @@
     <string name="mpv_open_website">Open the mpv official website</string>
     <string name="mpv_auto_download">Auto-download the portable version</string>
     <string name="mpv_downloading">Preparing the portable mpv...</string>
-    <string name="mpv_downloading_percent">Downloading the portable mpv... %1$s%%</string>
     <string name="mpv_download_failed">Failed to download mpv: %1$s\nYou can install it via winget/scoop, or download it manually and set its path in the mpvPath config item</string>
     <string name="mpv_redetect">Re-detect</string>
     <string name="mpv_open_in_browser">Open directly in browser</string>
@@ -1265,7 +1306,7 @@
     <string name="toc_updateing">Updating Chapters</string>
     <string name="webdav_application_authorization_error">Fail to authorize WebDav application</string>
     <string name="replace_rule_invalid">Pattern rule is empty or does not conform the regex specification.</string>
-    <string name="thread_count">Thread count</string>
+    <string name="thread_count">Threads and concurrency rate</string>
     <string name="delete_book_file">Delete source file</string>
     <string name="cloud_progress_exceeds_current">The cloud progress exceeds the current progress. Do you want to synchronize?</string>
     <string name="reply_review_to">Reply: %1$s</string>
@@ -1278,7 +1319,6 @@
     <string name="bg_alpha">Background alpha</string>
     <string name="bg_color">Background color</string>
     <string name="bg_image">Background images</string>
-    <string name="bitmap_cache_size_summary">Current cache max size %s MB</string>
     <string name="book_info_edit">Edit book information</string>
     <string name="book_tree_uri_s">Save location for books opened from other apps</string>
     <string name="book_url">Book Path</string>
@@ -1327,8 +1367,6 @@
     <string name="share_layout">Shared layout</string>
     <string name="share_selected_source">Share selected sources</string>
     <string name="source_edit_max_line_summary">%s,Setting the number of rows less than the maximum number of rows that can be displayed on the screen makes it easier to slide to other fields for editing.</string>
-    <string name="source_filter_rule_delete_all_confirm">Delete all filter rules?</string>
-    <string name="source_filter_rule_empty">No rules. Tap + to add.</string>
     <string name="style_name">Style name:</string>
     <string name="sure_clear_search_history">Are you sure to clear all search history</string>
     <string name="system_tts">System tts</string>
@@ -1338,6 +1376,7 @@
     <string name="text_font">Font</string>
     <string name="text_font_weight_converter">Text font weight switching</string>
     <string name="text_indent">Indent</string>
+    <string name="text_indent_level">Indent %1$d</string>
     <string name="text_letter_spacing">Word spacing</string>
     <string name="text_underline">Text underline</string>
     <string name="threads_num">Current threads %s</string>
@@ -1390,16 +1429,12 @@
         <item>my</item>
     </string-array>
     <string-array name="default_app_variant">
-        <item>Current</item>
         <item>Official</item>
         <item>Beta</item>
-        <item>Coexist</item>
     </string-array>
     <string-array name="default_app_variant_value">
-        <item>default_version</item>
         <item>official_version</item>
         <item>beta_release_version</item>
-        <item>beta_releaseA_version</item>
     </string-array>
     <string-array name="screen_direction_title">
         <item>Follow system</item>
@@ -1646,7 +1681,6 @@
     <string name="sure_upload">Remote webDav url exists, Continue?</string>
     <string name="no_books_dir">There is no book save location set!</string>
     <string name="no_book_found_bookshelf">No book found in bookshelf, import again ?</string>
-    <string name="archive_not_found">Can not find archive selected, continue to download ?</string>
     <string name="agree">Agree</string>
     <string name="refuse">Refuse</string>
     <string name="create_folder">Create Folder</string>
@@ -1666,12 +1700,12 @@
     <string name="default_version">Current</string>
     <string name="official_version">Official</string>
     <string name="beta_release_version">Beta</string>
-    <string name="beta_releaseA_version">Coexist</string>
     <string name="read_aloud_read_phone_state_permission_rationale">Legado needs phone state permission to pause speech during calls</string>
     <string name="sys_image_picker">System image picker</string>
     <string name="source_filter_rule_filtered_count">Filtered %1$d books</string>
     <string name="explore_style_normal">Normal</string>
     <string name="home_source_invalid">Source is invalid</string>
+    <string name="explore_option_invalidated">Options changed. Refresh or choose again.</string>
     <string name="bottom_nav_items_order">Bottom bar items order</string>
     <string name="debug_error">Debug error</string>
     <string name="select_explore_kind">Select explore kind</string>
@@ -1689,7 +1723,6 @@
         <item>By recent list</item>
         <item>By update time</item>
         <item>By book title</item>
-        <item>By sort manually</item>
         <item>Comprehensive</item>
         <item>Sort by author</item>
     </string-array>
@@ -1768,6 +1801,17 @@
     <string name="tvbox_searchable">Searchable</string>
     <string name="tvbox_filterable">Filterable</string>
     <string name="tvbox_jars">Spider jars</string>
+    <string name="compat_pack_section">Compatibility packs</string>
+    <string name="compat_pack_install">Install</string>
+    <string name="compat_pack_update">Update</string>
+    <string name="compat_pack_uninstall">Uninstall</string>
+    <string name="compat_pack_installed">Installed</string>
+    <string name="compat_pack_downloading">Downloading…</string>
+    <string name="compat_pack_download_progress">%1$d / %2$d bytes</string>
+    <string name="compat_pack_restart_required">Restart to take effect</string>
+    <string name="compat_pack_install_request_title">Missing runtime</string>
+    <string name="compat_pack_install_request_message">%1$s is required. Install it now? Restart the app to use it; the current action will not be retried automatically.</string>
+    <string name="compat_pack_remove_confirm">Remove %1$s? Restart the app for the change to take effect.</string>
     <string name="tvbox_jar_idle">Not downloaded</string>
     <string name="tvbox_jar_loading">Loading...</string>
     <string name="tvbox_jar_ready">Ready</string>

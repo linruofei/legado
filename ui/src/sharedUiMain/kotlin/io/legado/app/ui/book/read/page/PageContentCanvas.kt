@@ -2,9 +2,13 @@ package io.legado.app.ui.book.read.page
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -13,12 +17,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -30,6 +39,7 @@ import io.legado.app.ui.book.read.page.entities.TextLayoutCacheHandle
 import io.legado.app.ui.book.read.page.entities.TextPage
 import io.legado.app.ui.book.read.page.entities.column.BaseColumn
 import io.legado.app.ui.book.read.page.entities.column.ImageColumn
+import io.legado.app.ui.book.read.page.entities.column.InlineStyle
 import io.legado.app.ui.book.read.page.entities.column.ReviewColumn
 import io.legado.app.ui.book.read.page.entities.column.TextColumn
 import io.legado.app.ui.book.read.page.overlay.HighlightOverlay
@@ -37,6 +47,7 @@ import io.legado.app.ui.book.read.page.overlay.HighlightLineStyle
 import io.legado.app.ui.book.read.page.overlay.PageOverlayProjector
 import io.legado.app.ui.book.read.page.overlay.SearchHighlightOverlay
 import io.legado.app.ui.book.read.page.overlay.TTSHighlightOverlay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.yield
 import legado.ui.generated.resources.Res
 import org.jetbrains.compose.resources.decodeToImageBitmap
@@ -53,7 +64,7 @@ import org.jetbrains.compose.resources.decodeToImageBitmap
  * 1. 遍历 `textPage.lines`，每行 `line.lineTop` 作为 y 偏移（drawText topLeft.y = lineBase - baselineOffset）
  * 2. 遍历 `line.columns`，按 [BaseColumn] 实际类型分发：
  *    - [TextColumn]: drawText(charData)（选中/搜索高亮底色由 [drawOverlayLayers] 独立叠加）
- *    - [ImageColumn]: drawImage(renderCache as? ImageBitmap, srcSize, dstSize)
+ *    - [ImageColumn]: drawImage(渲染位持有的位图 / 正文图片表命中, srcSize, dstSize)
  *    - [ReviewColumn]: drawCircle + drawText(countText)
  * 3. 朗读/搜索下划线（E-Ink）与 `ReadBookConfig.underline` 下划线：drawLine
  *
@@ -103,11 +114,12 @@ fun PageContentCanvas(
         ensureTextLayoutCache(textPage, textMeasurer, style, density)
     }
 
-    // 正文图失败占位: 对齐原版 ImageProvider.errorBitmap (image_loading_error 资源图)。
-    // 组合期解码一次并缓存 (Canvas onDraw 非组合上下文不能加载资源, 也避免每帧解码);
-    // 解码完成后重组触发 Canvas 重绘, 失败图从灰块切换到错误图。
-    val failedImage by produceState<ImageBitmap?>(null) {
-        value = runCatching { Res.readBytes("drawable/image_loading_error.png").decodeToImageBitmap() }.getOrNull()
+    val failedImage = rememberImageErrorPlaceholder()
+    // 本页的图片引用: 本渲染位持有当前可见的每一张图 (含来自字节表的), 字节表只是复用池。
+    // 生命周期 = 本页在本渲染窗口内的可见期, 页切走/槽销毁/会话变化即重新同步。
+    val pageImages = rememberRenderedPageImages()
+    LaunchedEffect(textPage, ReaderImageCache.sessionToken) {
+        syncRenderedImages(visibleImageSources(listOf(textPage), contentOffset = 0f), pageImages)
     }
 
     Canvas(modifier = modifier) {
@@ -119,6 +131,8 @@ fun PageContentCanvas(
         if (drawTick < 0) return@Canvas
         // 文字选择起止变化：draw 阶段读 tick 建立订阅，只重绘不重组（拖拽热路径）
         if (selection != null && selection.tick < 0) return@Canvas
+        // 读本页图片状态建立快照订阅: 新图就绪只重绘本页
+        val images = pageImages
         drawPageContent(
             textPage = textPage,
             style = style,
@@ -129,9 +143,77 @@ fun PageContentCanvas(
             searchHighlight = searchHighlight,
             chapterHighlights = chapterHighlights,
             pagePos = pagePos,
+            renderedImages = { src -> ReaderImageCache.renderKey(src)?.let { images[it] } },
         )
     }
 }
+
+/**
+ * 渲染窗口内的正文图持有: 只保留当前可见的图。
+ *
+ * 字节表 (BodyImageStore) 是复用池, 会被缩容/其他消费者驱逐; 正在显示的图必须由渲染位
+ * 自己拿一份引用, 不论它是否在表里。图离开可见区即从持有里移除, 未完成的加载随之取消。
+ */
+@Composable
+fun rememberRenderedPageImages(): SnapshotStateMap<String, ImageBitmap> =
+    remember { mutableStateMapOf() }
+
+/**
+ * 当前实际可见的图片源: 逐页按页内相对偏移用 [TextLine.isVisible] 判可见行,
+ * 只扫渲染窗口内的这几页, 不扫整章。
+ *
+ * 判据与 [io.legado.app.ui.book.read.page.delegate.ScrollPageDelegateCompose.curVisiblePage]
+ * 同一套 (相对偏移 = 滚动偏移 + 前面页高累加)。
+ *
+ * @param contentOffset 滚动偏移 (恒 ≤ 0), 分页槽传 0
+ */
+fun visibleImageSources(
+    pages: List<TextPage?>,
+    contentOffset: Float,
+): Set<String> {
+    val sources = LinkedHashSet<String>()
+    var rel = contentOffset
+    for (page in pages) {
+        if (page == null) continue
+        for (line in page.lines) {
+            if (!line.isVisible(rel)) continue
+            for (column in line.columns) {
+                if (column is ImageColumn && column.src.isNotBlank()) sources.add(column.src)
+            }
+        }
+        rel += page.height
+    }
+    return sources
+}
+
+/**
+ * 可见图片集合的订阅源: 页数据换代与真实滚动偏移都是依赖。
+ *
+ * 读 [renderVersion] 而不是只读页对象: 分页数据是普通字段, 只有它是快照状态 ——
+ * 外部换页/重排且偏移仍为 0 时, 不读它就不会重算, 新页图片永远不请求、旧持有也不释放。
+ * 两个依赖同源共同订阅, 不是用偏移替代换代信号。
+ */
+fun visibleImageSourceFlow(
+    renderVersion: () -> Int,
+    pages: () -> List<TextPage?>,
+    contentOffset: () -> Float,
+): Flow<Set<String>> = snapshotFlow {
+    renderVersion().let { }
+    visibleImageSources(pages(), contentOffset())
+}
+
+/**
+ * 把 [sources] (当前可见图) 的引用同步到 [into]。
+ *
+ * 会话身份只在缓存内部捕获一次并贯穿 wanted 键、实际加载与发布核验,
+ * 因此不会出现「旧键装新书的图」或「失效键留新图」。
+ * 集合变化时先解除离开项的引用, 再为仍可见的每个源取一份自己的引用(含缓存命中);
+ * 各图并行加载, 单张失败不阻塞其余可见图。
+ */
+suspend fun syncRenderedImages(
+    sources: Set<String>,
+    into: SnapshotStateMap<String, ImageBitmap>,
+) = ReaderImageCache.syncVisible(sources, into)
 
 /**
  * 字符/字素 TextLayoutResult 享元缓存（组合阶段构建, 相同字符+样式只 measure 一次/页）。
@@ -156,11 +238,15 @@ internal class TextLayoutCache(
     internal val contentCharLayouts: HashMap<String, ColumnLayout>,
     internal val titleCharLayouts: HashMap<String, ColumnLayout>,
     internal val reviewLayouts: HashMap<String, ColumnLayout>,
+    internal val rubyLayouts: HashMap<String, TextLayoutResult>,
+    private val styledLayouts: ArrayList<StyledLayoutCache>,
+    private val contrastColors: HashMap<Long, Int>,
     private val textMeasurer: TextMeasurer,
     private val style: ReaderDrawStyle,
     private val density: Density,
-    private val contentBaseline: Float,
+    internal val contentBaseline: Float,
     private val titleBaseline: Float,
+    internal val rubyBaseline: Float,
     private val contentSpacingHalf: Float,
     private val titleSpacingHalf: Float,
 ) : TextLayoutCacheHandle {
@@ -170,12 +256,18 @@ internal class TextLayoutCache(
         contentCharLayouts.clear()
         titleCharLayouts.clear()
         reviewLayouts.clear()
+        rubyLayouts.clear()
+        styledLayouts.clear()
+        contrastColors.clear()
     }
 
     override fun recycle() {
         contentCharLayouts.clear()
         titleCharLayouts.clear()
         reviewLayouts.clear()
+        rubyLayouts.clear()
+        styledLayouts.clear()
+        contrastColors.clear()
     }
 
     /** 构建时的样式/密度快照是否与当前一致（一致才可复用） */
@@ -184,18 +276,31 @@ internal class TextLayoutCache(
 
     fun textLayout(column: TextColumn): ColumnLayout? {
         val isTitle = column.textLine.isTitle
-        val map = if (isTitle) titleCharLayouts else contentCharLayouts
-        val cached = map[column.charData]
-        if (cached != null) return cached
-        // miss 兜底: 就地重排版等异常路径按需 measure 补入, 不出现缺字
-        // （正常路径构建期已全量填充, 此处零触发）
-        return measureText(column.charData, isTitle)
+        val inline = column.style
+        if (isTitle || inline == null || !inline.bold && !inline.italic && inline.scale == 1f) {
+            val map = if (isTitle) titleCharLayouts else contentCharLayouts
+            return map[column.charData] ?: measureText(column.charData, isTitle)
+        }
+        val entry = styledCacheFor(inline, isTitle)
+        return entry.layouts[column.charData] ?: measureStyled(column.charData, inline, isTitle, entry)
+    }
+
+    internal fun prepareText(column: TextColumn): Boolean {
+        val isTitle = column.textLine.isTitle
+        val inline = column.style
+        if (isTitle || inline == null || !inline.bold && !inline.italic && inline.scale == 1f) {
+            val map = if (isTitle) titleCharLayouts else contentCharLayouts
+            if (map.containsKey(column.charData)) return false
+            measureText(column.charData, isTitle)
+            return true
+        }
+        val entry = styledCacheFor(inline, isTitle)
+        if (entry.layouts.containsKey(column.charData)) return false
+        measureStyled(column.charData, inline, isTitle, entry)
+        return true
     }
 
     internal fun measureText(charData: String, isTitle: Boolean): ColumnLayout {
-        // 用基础样式 measure (lineStyle 已含正文色): 朗读/搜索高亮色
-        // 不参与布局 (颜色不影响几何/换行), 由绘制期 drawText(color=...) 覆盖,
-        // 避免朗读逐词推进触发全页重 measure (见 drawTextColumn)
         val layout = textMeasurer.measure(
             charData,
             if (isTitle) style.titleStyle else style.contentStyle,
@@ -211,6 +316,58 @@ internal class TextLayoutCache(
             contentCharLayouts[charData] = columnLayout
         }
         return columnLayout
+    }
+
+    private fun styledCacheFor(inline: InlineStyle, isTitle: Boolean): StyledLayoutCache {
+        for (entry in styledLayouts) {
+            if (entry.isTitle == isTitle && entry.bold == inline.bold &&
+                entry.italic == inline.italic && entry.scale == inline.scale
+            ) {
+                return entry
+            }
+        }
+        val base = if (isTitle) style.titleStyle else style.contentStyle
+        val textStyle = style.styleFor(base, inline)
+        val baseline = textMeasurer.measure("水", textStyle).getLineBaseline(0)
+        val spacingHalf = with(density) {
+            textStyle.fontSize.toPx() * style.letterSpacingEm * 0.5f
+        }
+        val entry = StyledLayoutCache(
+            bold = inline.bold,
+            italic = inline.italic,
+            scale = inline.scale,
+            isTitle = isTitle,
+            baselineOffset = baseline,
+            letterSpacingHalf = spacingHalf,
+        )
+        styledLayouts.add(entry)
+        return entry
+    }
+
+    private fun measureStyled(
+        charData: String,
+        inline: InlineStyle,
+        isTitle: Boolean,
+        entry: StyledLayoutCache,
+    ): ColumnLayout {
+        val base = if (isTitle) style.titleStyle else style.contentStyle
+        val layout = textMeasurer.measure(charData, style.styleFor(base, inline))
+        val columnLayout = ColumnLayout(
+            layout = layout,
+            baselineOffset = entry.baselineOffset,
+            letterSpacingHalf = entry.letterSpacingHalf,
+        )
+        entry.layouts[charData] = columnLayout
+        return columnLayout
+    }
+
+    fun resolveContrastColor(sourceRgb: Int): Int {
+        val source = sourceRgb and 0xFFFFFF
+        val background = style.bgColor.toArgb() and 0xFFFFFF
+        val key = (source.toLong() shl 24) or background.toLong()
+        return contrastColors[key] ?: ensureContrast(source, background).also {
+            contrastColors[key] = it
+        }
     }
 
     fun reviewLayout(column: ReviewColumn): ColumnLayout? {
@@ -237,6 +394,34 @@ internal class TextLayoutCache(
         return columnLayout
     }
 
+    fun measureRuby(text: String): TextLayoutResult {
+        val cached = rubyLayouts[text]
+        if (cached != null) return cached
+        val layout = textMeasurer.measure(text, style.rubyStyle)
+        rubyLayouts[text] = layout
+        return layout
+    }
+
+    /** 测量失败图片的 alt 说明；无法绘制时返回 null。 */
+    fun measureAlt(text: String, maxWidthPx: Int, maxHeightPx: Int): TextLayoutResult? {
+        val altStyle = style.contentStyle.copy(
+            fontSize = style.contentStyle.fontSize * 0.85f,
+            color = style.textColor.copy(alpha = 0.7f),
+            textAlign = TextAlign.Center,
+        )
+        val layout = textMeasurer.measure(
+            text = text,
+            style = altStyle,
+            overflow = TextOverflow.Ellipsis,
+            constraints = Constraints(
+                maxWidth = maxWidthPx.coerceAtLeast(1),
+                maxHeight = maxHeightPx.coerceAtLeast(1),
+            ),
+        )
+        if (layout.lineCount == 0 || layout.getLineBottom(0) > maxHeightPx) return null
+        return layout
+    }
+
     companion object {
         /** 增量预热每批实际 measure 的字符数（批间 yield 让出主线程） */
         private const val COLUMN_BATCH = 64
@@ -245,6 +430,7 @@ internal class TextLayoutCache(
         private class BaselineValues(
             val contentBaseline: Float,
             val titleBaseline: Float,
+            val rubyBaseline: Float,
             val contentSpacingHalf: Float,
             val titleSpacingHalf: Float,
         ) {
@@ -258,6 +444,7 @@ internal class TextLayoutCache(
                     // 行基线 lineBase 需减去首行 baseline 偏移得到框顶 y (与 app 端 drawText(x, lineBase) 不同)
                     val contentBaseline = textMeasurer.measure("水", style.contentStyle).getLineBaseline(0)
                     val titleBaseline = textMeasurer.measure("水", style.titleStyle).getLineBaseline(0)
+                    val rubyBaseline = textMeasurer.measure("水", style.rubyStyle).getLineBaseline(0)
                     // letterSpacing 是 em（字号倍数），折算像素补偿量：fontSizePx * em * 0.5
                     // （组合阶段无 DrawScope.toPx, 用传入密度换算）
                     val contentSpacingHalf = with(density) {
@@ -266,7 +453,13 @@ internal class TextLayoutCache(
                     val titleSpacingHalf = with(density) {
                         style.titleStyle.fontSize.toPx() * style.letterSpacingEm * 0.5f
                     }
-                    return BaselineValues(contentBaseline, titleBaseline, contentSpacingHalf, titleSpacingHalf)
+                    return BaselineValues(
+                        contentBaseline,
+                        titleBaseline,
+                        rubyBaseline,
+                        contentSpacingHalf,
+                        titleSpacingHalf,
+                    )
                 }
             }
         }
@@ -282,11 +475,15 @@ internal class TextLayoutCache(
                 contentCharLayouts = HashMap(),
                 titleCharLayouts = HashMap(),
                 reviewLayouts = HashMap(),
+                rubyLayouts = HashMap(),
+                styledLayouts = ArrayList(),
+                contrastColors = HashMap(),
                 textMeasurer = textMeasurer,
                 style = style,
                 density = density,
                 contentBaseline = values.contentBaseline,
                 titleBaseline = values.titleBaseline,
+                rubyBaseline = values.rubyBaseline,
                 contentSpacingHalf = values.contentSpacingHalf,
                 titleSpacingHalf = values.titleSpacingHalf,
             )
@@ -310,26 +507,27 @@ internal class TextLayoutCache(
                 contentCharLayouts = HashMap(),
                 titleCharLayouts = HashMap(),
                 reviewLayouts = HashMap(),
+                rubyLayouts = HashMap(),
+                styledLayouts = ArrayList(),
+                contrastColors = HashMap(),
                 textMeasurer = textMeasurer,
                 style = style,
                 density = density,
                 contentBaseline = values.contentBaseline,
                 titleBaseline = values.titleBaseline,
+                rubyBaseline = values.rubyBaseline,
                 contentSpacingHalf = values.contentSpacingHalf,
                 titleSpacingHalf = values.titleSpacingHalf,
             )
             var measured = 0
             for (lineIndex in textPage.lines.indices) {
                 val textLine = textPage.lines[lineIndex]
-                val isTitle = textLine.isTitle
                 val columns = textLine.columns
                 for (columnIndex in columns.indices) {
                     val column = columns[columnIndex]
                     when (column) {
                         is TextColumn -> {
-                            val map = if (isTitle) cache.titleCharLayouts else cache.contentCharLayouts
-                            if (!map.containsKey(column.charData)) {
-                                cache.measureText(column.charData, isTitle)
+                            if (cache.prepareText(column)) {
                                 if (++measured % COLUMN_BATCH == 0) yield()
                             }
                         }
@@ -342,6 +540,12 @@ internal class TextLayoutCache(
                         else -> Unit // ButtonColumn 等暂无绘制
                     }
                 }
+                for (ruby in textLine.rubies) {
+                    if (!cache.rubyLayouts.containsKey(ruby.text)) {
+                        cache.measureRuby(ruby.text)
+                        if (++measured % COLUMN_BATCH == 0) yield()
+                    }
+                }
             }
             return cache
         }
@@ -349,16 +553,12 @@ internal class TextLayoutCache(
         private fun fillAll(textPage: TextPage, cache: TextLayoutCache) {
             for (lineIndex in textPage.lines.indices) {
                 val textLine = textPage.lines[lineIndex]
-                val isTitle = textLine.isTitle
                 val columns = textLine.columns
                 for (columnIndex in columns.indices) {
                     val column = columns[columnIndex]
                     when (column) {
                         is TextColumn -> {
-                            val map = if (isTitle) cache.titleCharLayouts else cache.contentCharLayouts
-                            if (!map.containsKey(column.charData)) {
-                                cache.measureText(column.charData, isTitle)
-                            }
+                            cache.prepareText(column)
                         }
                         is ReviewColumn -> {
                             if (!cache.reviewLayouts.containsKey(column.countText)) {
@@ -366,6 +566,11 @@ internal class TextLayoutCache(
                             }
                         }
                         else -> Unit // ButtonColumn 等暂无绘制
+                    }
+                }
+                for (ruby in textLine.rubies) {
+                    if (!cache.rubyLayouts.containsKey(ruby.text)) {
+                        cache.measureRuby(ruby.text)
                     }
                 }
             }
@@ -379,6 +584,17 @@ internal class ColumnLayout(
     val baselineOffset: Float,
     val letterSpacingHalf: Float,
 )
+
+internal class StyledLayoutCache(
+    val bold: Boolean,
+    val italic: Boolean,
+    val scale: Float,
+    val isTitle: Boolean,
+    val baselineOffset: Float,
+    val letterSpacingHalf: Float,
+) {
+    val layouts = HashMap<String, ColumnLayout>()
+}
 
 /**
  * 取或建页的逐列 TextLayoutResult 缓存（组合期调用；与 [PageContentCanvas] 的
@@ -427,6 +643,7 @@ internal fun DrawScope.drawPageContent(
     searchHighlight: SearchHighlightOverlay? = null,
     chapterHighlights: List<HighlightOverlay> = emptyList(),
     pagePos: Int = 0,
+    renderedImages: (String) -> ImageBitmap? = { null },
 ) {
     if (offsetY == 0f) {
         drawPageContentInner(
@@ -438,7 +655,8 @@ internal fun DrawScope.drawPageContent(
             ttsHighlight,
             searchHighlight,
             chapterHighlights,
-            pagePos
+            pagePos,
+            renderedImages,
         )
     } else {
         translate(left = 0f, top = offsetY) {
@@ -451,7 +669,8 @@ internal fun DrawScope.drawPageContent(
                 ttsHighlight,
                 searchHighlight,
                 chapterHighlights,
-                pagePos
+                pagePos,
+                renderedImages,
             )
         }
     }
@@ -459,6 +678,9 @@ internal fun DrawScope.drawPageContent(
 
 /**
  * [drawPageContent] 的零平移主体。
+ *
+ * @param renderedImages 本渲染位实际持有的图（超出字节预算的图不存缓存, 由当前可见
+ *   渲染位持有到离开可见区）
  */
 private fun DrawScope.drawPageContentInner(
     textPage: TextPage,
@@ -470,6 +692,7 @@ private fun DrawScope.drawPageContentInner(
     searchHighlight: SearchHighlightOverlay? = null,
     chapterHighlights: List<HighlightOverlay> = emptyList(),
     pagePos: Int = 0,
+    renderedImages: (String) -> ImageBitmap? = { null },
 ) {
     // 1. 基础不可变内容层（文字、图片、段评气泡、基础下划线、朗读/搜索高亮文字色）
     val ttsLines = ttsHighlight?.let { PageOverlayProjector.projectTTS(textPage, it) } ?: IntRange.EMPTY
@@ -481,6 +704,7 @@ private fun DrawScope.drawPageContentInner(
         ttsLines,
         searchHighlight,
         chapterHighlights,
+        renderedImages,
     )
 
     // 2. 独立叠加绘制层（Overlay 几何投影高亮）
@@ -505,10 +729,13 @@ private fun DrawScope.drawBasePageContent(
     ttsLines: IntRange,
     searchHighlight: SearchHighlightOverlay?,
     chapterHighlights: List<HighlightOverlay>,
+    renderedImages: (String) -> ImageBitmap?,
 ) {
     // 基线折算/字间距补偿/字符享元 TextLayoutResult 均已在 [TextLayoutCache] 构建时缓存,
     // 每帧只重放绘制 (drawText(layoutResult, topLeft = Offset(x, y)) 零 measure)。
     val underlineWidth = 1.dp.toPx()
+    val bodyTextHeight = textPage.contentPaintTextHeight
+    val inlineLineWidth = style.contentStyle.fontSize.toPx() / 16f
     for (lineIndex in textPage.lines.indices) {
         val textLine = textPage.lines[lineIndex]
         val isReadAloud = lineIndex in ttsLines
@@ -530,6 +757,29 @@ private fun DrawScope.drawBasePageContent(
                 size = Size((textLine.lineEnd - left).coerceAtLeast(0f), lineHeight),
                 cornerRadius = CornerRadius(radius, radius),
             )
+        }
+        val descent = lineTop + textLine.extraTop + bodyTextHeight - lineBase
+        val underlineY = lineBase + descent * 0.5f
+        val strikeY = lineTop + textLine.extraTop + bodyTextHeight / 2f
+        var underlineStart = 0f
+        var underlineEnd = 0f
+        var underlineColor: Color? = null
+        var underlineShift = 0f
+        var strikeStart = 0f
+        var strikeEnd = 0f
+        var strikeColor: Color? = null
+        var strikeShift = 0f
+        fun flushUnderline() {
+            val color = underlineColor ?: return
+            drawLineUnderline(
+                underlineStart, underlineEnd, underlineY + underlineShift, color, inlineLineWidth,
+            )
+            underlineColor = null
+        }
+        fun flushStrike() {
+            val color = strikeColor ?: return
+            drawLineUnderline(strikeStart, strikeEnd, strikeY + strikeShift, color, inlineLineWidth)
+            strikeColor = null
         }
         var columnChapterOffset = 0
         for (columnIndex in textLine.columns.indices) {
@@ -555,36 +805,102 @@ private fun DrawScope.drawBasePageContent(
                         }
                         // 底色方案下朗读行保持正文色：底色已经足够标识，再换字色会糊成一团
                         val isReadAloudText = isReadAloud && readAloudBackground == null
+                        val inline = column.style
+                        val textColor = if (isReadAloudText || isSearchHit || isEInkHighlightHit) {
+                            style.accentColor
+                        } else {
+                            val rgb = inline?.color
+                            if (rgb == null) {
+                                style.textColor
+                            } else {
+                                Color(layoutCache.resolveContrastColor(rgb) or 0xFF000000.toInt())
+                            }
+                        }
+                        val baselineShift = when (inline?.script) {
+                            1 -> -0.35f * bodyTextHeight
+                            2 -> 0.25f * bodyTextHeight
+                            else -> 0f
+                        }
                         drawTextColumn(
                             column = column,
                             layout = cached,
-                            textColor = if (isReadAloudText || isSearchHit || isEInkHighlightHit) {
-                                style.accentColor
-                            } else {
-                                style.textColor
-                            },
-                            lineBase = lineBase,
+                            textColor = textColor,
+                            lineBase = lineBase + baselineShift,
                         )
+                        if (inline?.underline == true) {
+                            if (underlineColor == null) {
+                                underlineStart = column.start
+                                underlineEnd = column.end
+                                underlineColor = textColor
+                                underlineShift = baselineShift
+                            } else if (underlineColor == textColor && underlineShift == baselineShift) {
+                                underlineEnd = column.end
+                            } else {
+                                flushUnderline()
+                                underlineStart = column.start
+                                underlineEnd = column.end
+                                underlineColor = textColor
+                                underlineShift = baselineShift
+                            }
+                        } else {
+                            flushUnderline()
+                        }
+                        if (inline?.strike == true) {
+                            if (strikeColor == null) {
+                                strikeStart = column.start
+                                strikeEnd = column.end
+                                strikeColor = textColor
+                                strikeShift = baselineShift
+                            } else if (strikeColor == textColor && strikeShift == baselineShift) {
+                                strikeEnd = column.end
+                            } else {
+                                flushStrike()
+                                strikeStart = column.start
+                                strikeEnd = column.end
+                                strikeColor = textColor
+                                strikeShift = baselineShift
+                            }
+                        } else {
+                            flushStrike()
+                        }
+                    } else {
+                        flushUnderline()
+                        flushStrike()
                     }
                 }
-                is ImageColumn -> drawImageColumn(
-                    column = column,
-                    lineTop = lineTop,
-                    lineHeight = lineHeight,
-                    placeholderColor = style.textColor,
-                    failedImage = failedImage,
-                )
-                is ReviewColumn -> drawReviewColumn(
-                    column = column,
-                    layout = layoutCache.reviewLayout(column),
-                    reviewColor = style.reviewColor,
-                    lineTop = lineTop,
-                    lineHeight = lineHeight,
-                )
-                else -> Unit // ButtonColumn 等暂无绘制
+                is ImageColumn -> {
+                    flushUnderline()
+                    flushStrike()
+                    drawImageColumn(
+                        column = column,
+                        lineTop = lineTop,
+                        lineHeight = lineHeight,
+                        failedImage = failedImage,
+                        renderedImage = renderedImages(column.src),
+                        style = style,
+                        layoutCache = layoutCache,
+                    )
+                }
+                is ReviewColumn -> {
+                    flushUnderline()
+                    flushStrike()
+                    drawReviewColumn(
+                        column = column,
+                        layout = layoutCache.reviewLayout(column),
+                        reviewColor = style.reviewColor,
+                        lineTop = lineTop,
+                        lineHeight = lineHeight,
+                    )
+                }
+                else -> {
+                    flushUnderline()
+                    flushStrike()
+                }
             }
             columnChapterOffset += if (column is TextColumn) column.charData.length else 1
         }
+        flushUnderline()
+        flushStrike()
         val hasSearchResult = searchHighlight?.let {
             PageOverlayProjector.isSearchRangeHit(
                 textPage = textPage,
@@ -600,6 +916,21 @@ private fun DrawScope.drawBasePageContent(
             it.chapterIndex == textPage.chapterIndex &&
                 textLine.chapterPosition < it.endExclusive &&
                 textLine.chapterPosition + textLine.charSize > it.start
+        }
+        if (textLine.rubies.isNotEmpty()) {
+            val rubyColor = if (isReadAloud || hasSearchResult || hasHighlightResult) {
+                style.accentColor
+            } else {
+                style.textColor
+            }
+            for (ruby in textLine.rubies) {
+                val layout = layoutCache.measureRuby(ruby.text)
+                val width = layout.size.width.toFloat()
+                val x = (ruby.start + ruby.end - width) / 2f
+                val y = lineTop
+                if (x >= size.width || y >= size.height) continue
+                drawText(layout, topLeft = Offset(x, y), color = rubyColor)
+            }
         }
         if (style.isEInk && (isReadAloud || hasSearchResult || hasHighlightResult)) {
             drawLineUnderline(
@@ -794,11 +1125,13 @@ private fun DrawScope.drawTextColumn(
 /**
  * 绘制图片列：对应 app 端 `ColumnRender.drawImageColumn`。
  *
- * 位图取自 [ReaderImageCache]（排版时 `ImageResolver.getImageSize` 已解码入缓存），
- * 被 LRU 淘汰时就地发起异步补加载，加载完成自增 version 触发本页重绘。
- * app 端 actual 侧填过 [ImageColumn.renderCache] 时优先用它。
+ * 位图取自 [ReaderImageCache]，
+ * 被 LRU 淘汰时由本渲染位在组合阶段经单飞重新取图，新图进表后自增 version 触发重绘。
+ * 超出字节预算的图不进表, 由本渲染位（组合内的持有）自己持有, 随页/槽离开即释放;
+ * 多个同时可见的图各持各的，不会互相顶掉。
  *
- * 加载中画灰色占位块，取图失败绘制 image_loading_error 错误图
+ * 未取到图时不铺底色；取图失败（含空 src）优先在框内绘制 alt 说明，
+ * 无法绘制说明或无说明时绘制 image_loading_error 错误图
  * （对照 app 端 ImageProvider 的 errorBitmap，按原图占位矩形等比居中）。
  *
  * 缩放比例：保持原图宽高比，按 containerW/containerH 中较小者缩放，
@@ -808,16 +1141,22 @@ private fun DrawScope.drawImageColumn(
     column: ImageColumn,
     lineTop: Float,
     lineHeight: Float,
-    placeholderColor: Color,
     failedImage: ImageBitmap?,
+    renderedImage: ImageBitmap?,
+    style: ReaderDrawStyle,
+    layoutCache: TextLayoutCache,
 ) {
     val containerW = column.end - column.start
     val containerH = lineHeight
-    val bitmap = column.renderCache as? ImageBitmap ?: ReaderImageCache.peek(column.src)
+    val src = column.src
+    // 先取本渲染位实际持有的图（超出字节预算、未进缓存的由它持有）
+    val bitmap = renderedImage ?: if (src.isBlank()) null else ReaderImageCache.peek(src)
     if (bitmap == null) {
-        val failed = ReaderImageCache.isFailed(column.src)
-        if (!failed && column.src.isNotBlank()) ReaderImageCache.requestAsync(column.src)
-        drawImagePlaceholder(column.start, lineTop, containerW, containerH, placeholderColor, failed, failedImage)
+        val failed = src.isBlank() || ReaderImageCache.isFailed(src)
+        drawImagePlaceholder(
+            column.start, lineTop, containerW, containerH, failed, failedImage,
+            column.alt, style, layoutCache,
+        )
         return
     }
     val bW = bitmap.width.toFloat()
@@ -841,27 +1180,35 @@ private fun DrawScope.drawImageColumn(
     )
 }
 
-/** 图片占位：加载中为浅色实块（本地增强，原版无加载中占位）；失败时再叠错误图
- * （对齐原版 ImageProvider 的 errorBgPaint 灰底 + errorBitmap 直画语义）。 */
+/** 图片占位：未取到图时不铺底色；失败时优先画 alt 说明，无法绘制或无说明则画错误图。 */
 private fun DrawScope.drawImagePlaceholder(
     left: Float,
     top: Float,
     width: Float,
     height: Float,
-    color: Color,
     failed: Boolean,
     errorImage: ImageBitmap?,
+    alt: String,
+    style: ReaderDrawStyle,
+    layoutCache: TextLayoutCache,
 ) {
     if (width <= 0f || height <= 0f) return
-    drawRect(
-        color = color.copy(alpha = 0.08f),
-        topLeft = Offset(left, top),
-        size = Size(width, height),
-    )
     if (!failed) return
+    val trimmedAlt = alt.trim()
+    val altLayout = if (trimmedAlt.isEmpty()) null else {
+        layoutCache.measureAlt(trimmedAlt, (width - 8f).toInt(), height.toInt())
+    }
+    if (altLayout != null) {
+        val altW = altLayout.size.width.toFloat()
+        val altH = altLayout.size.height.toFloat()
+        val x = left + (width - altW) / 2f
+        val y = top + ((height - altH) / 2f).coerceAtLeast(0f)
+        clipRect(left = left, top = top, right = left + width, bottom = top + height) {
+            drawText(altLayout, topLeft = Offset(x, y), color = style.textColor.copy(alpha = 0.7f))
+        }
+        return
+    }
     val image = errorImage ?: return
-    // 对齐原版 drawBitmap(bitmap, null, cachedRectF, paint) 语义: 错误图按自身宽高比在
-    // 容器矩形内等比居中 (image_loading_error 512×512 即正方形), 与正常图片列居中缩放算法一致
     val scale = (width / image.width).coerceAtMost(height / image.height)
     val drawW = image.width * scale
     val drawH = image.height * scale
@@ -922,3 +1269,16 @@ private fun DrawScope.drawReviewColumn(
     // 缓存布局零 measure 重放
     drawText(layout.layout, topLeft = countTopLeft)
 }
+
+/**
+ * 正文图失败占位位图: 组合期解码一次并缓存。
+ *
+ * Canvas 的绘制期不能加载资源, 每帧解码又是纯浪费; 解码完成后重组触发重绘, 失败图才画得出来。
+ */
+@Composable
+internal fun rememberImageErrorPlaceholder(): ImageBitmap? =
+    produceState<ImageBitmap?>(null) {
+        value = runCatching {
+            Res.readBytes("drawable/image_loading_error.png").decodeToImageBitmap()
+        }.getOrNull()
+    }.value

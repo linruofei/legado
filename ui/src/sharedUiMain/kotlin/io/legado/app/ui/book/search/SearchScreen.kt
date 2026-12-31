@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -63,7 +64,8 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.data.entities.SearchKeyword
 import io.legado.app.help.config.AppConfigProviders
-import io.legado.app.model.webBook.ExploreOption
+import io.legado.app.model.webBook.ExploreOptionUiState
+import io.legado.app.model.webBook.PluginFilterSession
 import io.legado.app.model.webBook.SEARCH_LAYOUT_SOURCE_GROUP
 import io.legado.app.model.webBook.SourceSearchGroup
 import io.legado.app.ui.main.home.SectionCoverRow
@@ -72,9 +74,12 @@ import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridS
 import io.legado.app.ui.main.home.SectionTitleRow
 import io.legado.app.ui.book.manga.extension.PluginSearchFilterRow
 import io.legado.app.ui.book.read.ReadMenuFab
+import io.legado.app.ui.bookshelf.CoverRatioLayoutState
 import io.legado.app.ui.bookshelf.CoverSlotRatio
 import io.legado.app.ui.bookshelf.KindLabels
 import io.legado.app.ui.bookshelf.LocalBookCoverSlot
+import io.legado.app.ui.bookshelf.LocalCoverRatioLayout
+import io.legado.app.ui.bookshelf.coverResourceKey
 import io.legado.app.ui.root.LocalSharedCoverBinding
 import io.legado.app.ui.root.rememberSharedCoverSourceBinding
 import io.legado.app.ui.bookshelf.ShelfExploreListItem
@@ -103,6 +108,7 @@ import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 import io.legado.app.ui.compose.theme.LocalEInk
 import io.legado.app.utils.ColorUtils
+import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.flow.distinctUntilChanged
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.all_source
@@ -121,6 +127,7 @@ import legado.ui.generated.resources.search_result_empty
 import legado.ui.generated.resources.search_result_empty_close_precision
 import legado.ui.generated.resources.search_result_empty_switch_all
 import legado.ui.generated.resources.search_scope
+import legado.ui.generated.resources.search_tags
 import legado.ui.generated.resources.source_filter_rule
 import legado.ui.generated.resources.stop
 import org.jetbrains.compose.resources.stringResource
@@ -139,8 +146,14 @@ interface SearchNavCallbacks {
     /** 点击书籍 (补 notShelf type 后进详情, 宿主实现跳转); [sharedToken] = 被点封面自签的共享配对 token。 */
     fun onBookClick(book: BaseBook, longClick: Boolean = false, sharedToken: String? = null)
 
-    /** 按源分类区块标题点击: 进单源搜索结果页 (发现 show 界面, 数据走 [source] 的搜索 url)。 */
-    fun onSourceSectionClick(source: BookSource, keyword: String)
+    /** 按源分类区块标题点击: 进单源搜索结果页 (发现 show 界面, 数据走 [source] 的搜索 url);
+     *  [tagValues]/[tagNames] 为本次搜索的已选标签值与显示名。 */
+    fun onSourceSectionClick(
+        source: BookSource,
+        keyword: String,
+        tagValues: List<String?>,
+        tagNames: List<String>,
+    )
 
     /** 进入书源管理页。 */
     fun onManageBookSources()
@@ -171,7 +184,12 @@ interface SearchNavCallbacks {
 object NoOpSearchNavCallbacks : SearchNavCallbacks {
     override fun onBack() {}
     override fun onBookClick(book: BaseBook, longClick: Boolean, sharedToken: String?) {}
-    override fun onSourceSectionClick(source: BookSource, keyword: String) {}
+    override fun onSourceSectionClick(
+        source: BookSource,
+        keyword: String,
+        tagValues: List<String?>,
+        tagNames: List<String>,
+    ) {}
     override fun onManageBookSources() {}
     override fun onAlertSearchScope() {}
     override fun onShowSourceFilterRule() {}
@@ -239,6 +257,8 @@ fun SearchScreen(
     val query by viewModel.query.collectAsState()
     val inputHelpVisible by viewModel.inputHelpVisible.collectAsState()
     val historyKeys by viewModel.historyKeys.collectAsState()
+    val selectedTags by viewModel.selectedTags.collectAsState()
+    val tagSuggestions by viewModel.tagSuggestions.collectAsState()
     val bookshelfBooks by viewModel.bookshelfBooks.collectAsState()
     val resultBooks by viewModel.searchBooks.collectAsState(initial = emptyList())
     val searchGroups by viewModel.searchGroups.collectAsState(initial = emptyList<SourceSearchGroup>())
@@ -250,14 +270,33 @@ fun SearchScreen(
     val precisionSearch by viewModel.precisionSearch.collectAsState()
     val manualStopped by viewModel.manualStopped.collectAsState()
 
+    // 封面比例布局状态: 互斥的帮助区与结果区共用一份, 两者切换不丢已确定的 AUTO 比例。
+    // 活跃集合 = 搜索结果 ∪ 按源分类各组结果 ∪ 书架命中区, 随结果集增删收敛
+    // (新关键词重搜时搜索结果身份全部清出, 书架命中区仍在页内则保留);
+    // 持有者在页面组合内, 页面离开组合即整体丢弃
+    val coverRatioState = remember { CoverRatioLayoutState() }
+    val activeCoverResources = remember(resultBooks, searchGroups, bookshelfBooks, bookshelfVersion) {
+        buildSet {
+            resultBooks.forEach { add(it.coverResourceKey(viewModel.isInBookShelf(it))) }
+            searchGroups.forEach { group ->
+                group.books.forEach { add(it.coverResourceKey(viewModel.isInBookShelf(it))) }
+            }
+            bookshelfBooks.forEach { add(it.coverResourceKey()) }
+        }
+    }
+    SideEffect { coverRatioState.updateActiveResources(activeCoverResources) }
+
     // 输入帮助区两个列表的滚动状态: 滚动中失焦不收帮助区 (对照原版 isScrollingHelp)
     val shelfHelpGridState = rememberLazyGridState()
     val historyHelpScrollState = rememberScrollState()
     val focusManager = LocalFocusManager.current
+    // 输入框当前是否持有焦点: 删标签时据此决定立即重搜还是等提交
+    var fieldFocused by remember { mutableStateOf(false) }
 
     // 搜索框焦点变化 (对照原版 setOnQueryTextFocusChangeListener):
     // 搜索中, 或"失焦且结果非空且关键词非空且帮助列表未滚动"时收起输入帮助, 其余显示
     val onFieldFocusChange: (Boolean) -> Unit = { focused ->
+        fieldFocused = focused
         val hasResult = resultBooks.isNotEmpty() || searchGroups.isNotEmpty()
         val hideHelp = isSearching || (
             !focused && hasResult && query.isNotBlank() &&
@@ -275,10 +314,8 @@ fun SearchScreen(
         }.collect { scrolling -> if (scrolling) focusManager.clearFocus() }
     }
 
-    val searchOptionsVersion by viewModel.searchOptionsVersion.collectAsState()
+    val sourceOptionsMap by viewModel.sourceSearchOptionsFlow.collectAsState()
     val pluginFiltersVersion by viewModel.pluginFiltersVersion.collectAsState()
-    // 聚簇顶部选项行快照: 仅单源时非空 (多源选项在各源区块内); 点击直改实例, 版本号驱动重读
-    val topSearchOptions = remember(searchOptionsVersion) { viewModel.getTopOptions() }
     // 本轮搜索源快照: 单源聚簇顶部筛选入口据此取源 (多源聚簇不展示筛选)
     val searchSources by viewModel.searchSources.collectAsState()
 
@@ -330,6 +367,17 @@ fun SearchScreen(
                         focusManager.clearFocus()
                         viewModel.onQuerySubmit()
                     },
+                    tags = selectedTags.map { it.display },
+                    onRemoveTag = { index ->
+                        selectedTags.getOrNull(index)?.let { tag ->
+                            viewModel.removeTag(tag, fieldFocused)
+                        }
+                    },
+                    onBackspaceTag = {
+                        selectedTags.lastOrNull()?.let { tag ->
+                            viewModel.removeTag(tag, fieldFocused)
+                        }
+                    },
                     focusEpoch = focusEpoch,
                     onFocusChange = onFieldFocusChange,
                     modifier = Modifier.weight(1f),
@@ -352,33 +400,65 @@ fun SearchScreen(
             Column(Modifier.fillMaxSize()) {
                 // 输入帮助区与结果区互斥, 只由焦点规则驱动 (对照原版 visibleInputHelp)
                 if (inputHelpVisible) {
-                    InputHelp(
-                        viewModel = viewModel,
-                        navCallbacks = navCallbacks,
-                        bookshelfBooks = bookshelfBooks,
-                        historyKeys = historyKeys,
-                        spanCount = spanCount,
-                        styleIsVideo = styleIsVideo,
-                        styleCols = styleCols,
-                        bookshelfVersion = bookshelfVersion,
-                        shelfCoverSlot = resolvedShelfCoverSlot,
-                        shelfGridState = shelfHelpGridState,
-                        historyScrollState = historyHelpScrollState,
-                        onHistoryClick = { word ->
-                            focusManager.clearFocus()
-                            viewModel.searchHistory(word)
-                        },
-                    )
+                    CompositionLocalProvider(LocalCoverRatioLayout provides coverRatioState) {
+                        InputHelp(
+                            viewModel = viewModel,
+                            navCallbacks = navCallbacks,
+                            bookshelfBooks = bookshelfBooks,
+                            historyKeys = historyKeys,
+                            tagSuggestions = tagSuggestions,
+                            onTagClick = { tag ->
+                                viewModel.selectTag(tag)
+                            },
+                            spanCount = spanCount,
+                            styleIsVideo = styleIsVideo,
+                            styleCols = styleCols,
+                            bookshelfVersion = bookshelfVersion,
+                            shelfCoverSlot = resolvedShelfCoverSlot,
+                            shelfGridState = shelfHelpGridState,
+                            historyScrollState = historyHelpScrollState,
+                            onHistoryClick = { word ->
+                                focusManager.clearFocus()
+                                viewModel.searchHistory(word)
+                            },
+                        )
+                    }
                 } else {
                     // 聚簇布局顶部选项行 (单源搜索): 按源分类布局下选项在各源区块内显示, 不重复
                     if (!isSourceGroupLayout) {
-                        ExploreOptionsRow(
-                            options = topSearchOptions,
-                            optionsVersion = searchOptionsVersion,
-                            onOptionSelected = {
-                                viewModel.search(viewModel.searchKey, resetOptions = false)
-                            },
-                        )
+                        val topSource = searchSources.singleOrNull()
+                        val topOptions = remember(sourceOptionsMap, topSource) {
+                            topSource?.let { source ->
+                                sourceOptionsMap[source.bookSourceUrl].orEmpty()
+                            }.orEmpty()
+                        }
+                        if (topSource != null) {
+                            ExploreOptionsRow(
+                                options = topOptions,
+                                ownerKey = topSource.bookSourceUrl to viewModel.searchKey,
+                                onSelect = { name, value ->
+                                    if (viewModel.selectSourceOption(
+                                            topSource.bookSourceUrl, name, value
+                                        )
+                                    ) {
+                                        viewModel.restartSourceSearch(topSource)
+                                    }
+                                },
+                                onMultiSelect = { name, values ->
+                                    if (viewModel.selectSourceOptions(
+                                            topSource.bookSourceUrl, name, values
+                                        )
+                                    ) {
+                                        viewModel.restartSourceSearch(topSource)
+                                    }
+                                },
+                                onReset = { name ->
+                                    if (viewModel.resetSourceOption(topSource.bookSourceUrl, name)) {
+                                        viewModel.restartSourceSearch(topSource)
+                                    }
+                                },
+                            )
+                        }
                     }
                     // 插件源筛选入口: 仅聚簇布局且本轮只有一个源时在顶部; 多源聚簇不展示
                     // (按源分类布局下入口在各源区块内)。会话实例由本页 VM 持有, 随页面销毁即丢。
@@ -387,34 +467,43 @@ fun SearchScreen(
                             source = searchSources.singleOrNull(),
                             sessionVersion = pluginFiltersVersion,
                             getSession = viewModel::getPluginFilterSession,
-                            ensureFilterSession = { viewModel.ensurePluginFilterSession(it) },
                             onFiltersChanged = { source -> viewModel.restartSourceSearch(source) },
                             onResetFilters = { source -> viewModel.resetSourceFilters(source) },
+                            onEditingChanged = { url, editing ->
+                                if (editing) viewModel.pauseSourcePagination(url)
+                                else viewModel.resumeSourcePagination(url)
+                            },
                         )
                     }
-                    ResultArea(
-                        viewModel = viewModel,
-                        navCallbacks = navCallbacks,
-                        books = resultBooks,
-                        groups = searchGroups,
-                        isSourceGroupLayout = isSourceGroupLayout,
-                        spanCount = spanCount,
-                        styleIsVideo = styleIsVideo,
-                        styleCols = styleCols,
-                        bookshelfVersion = bookshelfVersion,
-                        pluginFiltersVersion = pluginFiltersVersion,
-                        coverSlot = resolvedCoverSlot,
-                    )
+                    CompositionLocalProvider(LocalCoverRatioLayout provides coverRatioState) {
+                        ResultArea(
+                            viewModel = viewModel,
+                            navCallbacks = navCallbacks,
+                            books = resultBooks,
+                            groups = searchGroups,
+                            sourceOptions = sourceOptionsMap,
+                            isSourceGroupLayout = isSourceGroupLayout,
+                            spanCount = spanCount,
+                            styleIsVideo = styleIsVideo,
+                            styleCols = styleCols,
+                            bookshelfVersion = bookshelfVersion,
+                            pluginFiltersVersion = pluginFiltersVersion,
+                            coverSlot = resolvedCoverSlot,
+                        )
+                    }
                 }
             }
             RefreshBar(isSearching, Modifier.align(Alignment.TopStart))
             StartStopFab(
                 // 对照 searchFinally: 手动停止后按钮隐藏, 不显示"继续搜索"
                 visible = isSearching ||
-                    (!manualStopped && hasMore && viewModel.searchKey.isNotEmpty()),
+                    (!manualStopped && hasMore && viewModel.hasSearchCondition),
                 showStop = isSearching,
                 onClick = viewModel::onFabClick,
-                modifier = Modifier.align(Alignment.BottomEnd),
+                // 对照原版 fbStartStop.applyNavigationBarMargin(true): 按钮在导航栏上方
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(rememberNavigationBarPaddingValues()),
             )
         }
     }
@@ -427,6 +516,9 @@ private fun SearchField(
     query: String,
     onQueryChange: (String) -> Unit,
     onQuerySubmit: () -> Unit,
+    tags: List<String>,
+    onRemoveTag: (Int) -> Unit,
+    onBackspaceTag: () -> Unit,
     focusEpoch: Int,
     onFocusChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -443,13 +535,16 @@ private fun SearchField(
     }
     // receiptIntent 无 key 时请求焦点
     LaunchedEffect(focusEpoch) {
-        if (focusEpoch > 0) runCatching { focusRequester.requestFocus() }
+        if (focusEpoch > 0) ignoreError { focusRequester.requestFocus() }
     }
     AppSearchField(
         value = query,
         onValueChange = onQueryChange,
         hint = stringResource(Res.string.search_book_key),
         onSearch = onQuerySubmit,
+        tags = tags,
+        onRemoveTag = onRemoveTag,
+        onBackspaceTag = onBackspaceTag,
         modifier = modifier,
         textFieldModifier = Modifier
             .focusRequester(focusRequester)
@@ -522,6 +617,20 @@ private fun CheckMenuItem(text: String, checked: Boolean, onClick: () -> Unit) {
 
 // ===== 输入帮助: 书架命中区与历史词互斥 =====
 
+/** 标签建议量超过该值时改用懒加载列表; 仅决定布局方式, 不截断标签。 */
+private const val TAG_LAZY_THRESHOLD = 32
+
+/** 懒加载列表每块的标签数: 控制单次组合量, 同时保留 FlowRow 的自然宽度。 */
+private const val TAG_LAZY_CHUNK = 16
+
+@Composable
+private fun TagSuggestionChip(tag: SearchTagItem, onClick: (SearchTagItem) -> Unit) {
+    AppFilletTextButton(
+        text = tag.display,
+        onClick = { onClick(tag) },
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColumnScope.InputHelp(
@@ -529,6 +638,8 @@ private fun ColumnScope.InputHelp(
     navCallbacks: SearchNavCallbacks,
     bookshelfBooks: List<io.legado.app.data.entities.Book>,
     historyKeys: List<SearchKeyword>,
+    tagSuggestions: List<SearchTagItem>,
+    onTagClick: (SearchTagItem) -> Unit,
     spanCount: Int,
     styleIsVideo: Boolean,
     styleCols: Int,
@@ -552,6 +663,48 @@ private fun ColumnScope.InputHelp(
                 )
             }
         }
+    if (tagSuggestions.isNotEmpty()) {
+        Text(
+            text = stringResource(Res.string.search_tags),
+            color = colors.primaryText,
+            fontSize = 14.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(DesignTokens.spacingDefault),
+        )
+        if (tagSuggestions.size <= TAG_LAZY_THRESHOLD) {
+            FlowRow(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 160.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = DesignTokens.spacingDefault),
+            ) {
+                tagSuggestions.forEach { tag ->
+                    TagSuggestionChip(tag, onTagClick)
+                }
+            }
+        } else {
+            // 大词表按固定条数分块交给 LazyColumn 虚拟化, 只组合可见块; 不截断任何标签。
+            val chunkCount = (tagSuggestions.size + TAG_LAZY_CHUNK - 1) / TAG_LAZY_CHUNK
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .height(160.dp)
+                    .padding(horizontal = DesignTokens.spacingDefault),
+            ) {
+                items(count = chunkCount) { chunkIndex ->
+                    val from = chunkIndex * TAG_LAZY_CHUNK
+                    val to = minOf(from + TAG_LAZY_CHUNK, tagSuggestions.size)
+                    FlowRow(Modifier.fillMaxWidth()) {
+                        for (index in from until to) {
+                            TagSuggestionChip(tagSuggestions[index], onTagClick)
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (bookshelfBooks.isNotEmpty()) {
         Text(
             text = stringResource(Res.string.bookshelf),
@@ -684,6 +837,7 @@ private fun ColumnScope.ResultArea(
     navCallbacks: SearchNavCallbacks,
     books: List<SearchBook>,
     groups: List<SourceSearchGroup>,
+    sourceOptions: Map<String, List<ExploreOptionUiState>>,
     isSourceGroupLayout: Boolean,
     spanCount: Int,
     styleIsVideo: Boolean,
@@ -698,6 +852,7 @@ private fun ColumnScope.ResultArea(
             viewModel,
             navCallbacks,
             groups,
+            sourceOptions,
             styleIsVideo,
             pluginFiltersVersion,
             bookshelfVersion,
@@ -864,16 +1019,12 @@ private fun ColumnScope.ResultArea(
 
 // ===== 结果区 (按源分类布局) =====
 
-/**
- * 按源分类结果区: 一个书源一个区块 (源名标题行 + 该源结果横向封面行),
- * 视觉同主页展示项区块 (SectionTitleRow + SectionCoverRow); 组顺序 = 源完成顺序。
- * 标题行整行可点 → 单源搜索结果页 (AppRoute.SourceSearchShow, 发现 show 界面 + 搜索 url)。
- */
 @Composable
 private fun ColumnScope.SourceGroupResultArea(
     viewModel: SearchViewModel,
     navCallbacks: SearchNavCallbacks,
     groups: List<SourceSearchGroup>,
+    sourceOptions: Map<String, List<ExploreOptionUiState>>,
     styleIsVideo: Boolean,
     pluginFiltersVersion: Int,
     bookshelfVersion: Int,
@@ -895,11 +1046,12 @@ private fun ColumnScope.SourceGroupResultArea(
             .fillMaxWidth()
             .weight(1f),
     ) {
-        items(groups, key = { it.source.bookSourceUrl }) { group ->
+        items(groups, key = { it.source.bookSourceUrl }) { section ->
             SourceSection(
                 viewModel,
                 navCallbacks,
-                group,
+                section,
+                sourceOptions[section.source.bookSourceUrl].orEmpty(),
                 styleIsVideo,
                 pluginFiltersVersion,
                 coverSlot,
@@ -912,47 +1064,65 @@ private fun ColumnScope.SourceGroupResultArea(
 private fun SourceSection(
     viewModel: SearchViewModel,
     navCallbacks: SearchNavCallbacks,
-    group: SourceSearchGroup,
+    section: SourceSearchGroup,
+    options: List<ExploreOptionUiState>,
     styleIsVideo: Boolean,
     pluginFiltersVersion: Int,
     coverSlot: @Composable (SearchBook, Modifier, CoverSlotRatio) -> Unit,
 ) {
+    val source = section.source
     // 区块留白对照主页展示项 (SectionHolder.root: top default=8 / bottom xs=4)
     Column(
         Modifier
             .fillMaxWidth()
             .padding(top = DesignTokens.spacingDefault, bottom = DesignTokens.spacingXs),
     ) {
-        SectionTitleRow(group.source.bookSourceName) {
-            navCallbacks.onSourceSectionClick(group.source, viewModel.searchKey)
+        SectionTitleRow(source.bookSourceName) {
+            // 标签与关键词同取当前轮次快照: 即所点区块的搜索条件
+            navCallbacks.onSourceSectionClick(
+                source, viewModel.searchKey, viewModel.searchTagValues, viewModel.searchTagNames
+            )
         }
         // 插件源筛选入口 (仅插件源声明了筛选器时一行): 紧跟源标题, 在参数选项行之上
         PluginSearchFilterRow(
-            source = group.source,
+            source = source,
             sessionVersion = pluginFiltersVersion,
             getSession = viewModel::getPluginFilterSession,
-            ensureFilterSession = { viewModel.ensurePluginFilterSession(it) },
             onFiltersChanged = { viewModel.restartSourceSearch(it) },
             onResetFilters = { viewModel.resetSourceFilters(it) },
+            onEditingChanged = { url, editing ->
+                if (editing) viewModel.pauseSourcePagination(url)
+                else viewModel.resumeSourcePagination(url)
+            },
         )
         // 该源搜索 url 声明的可配置项 chip 行 (无声明为零行): 点选只重搜该源
-        val optionsVersion by viewModel.searchOptionsVersion.collectAsState()
-        val sourceOptions = remember(group.source.bookSourceUrl, optionsVersion) {
-            viewModel.getSourceOptions(group.source.bookSourceUrl)
-        }
         ExploreOptionsRow(
-            options = sourceOptions,
-            optionsVersion = optionsVersion,
-            onOptionSelected = { viewModel.onSourceOptionChanged(group.source.bookSourceUrl) },
+            options = options,
+            ownerKey = source.bookSourceUrl to viewModel.searchKey,
+            onSelect = { name, value ->
+                if (viewModel.selectSourceOption(source.bookSourceUrl, name, value)) {
+                    viewModel.restartSourceSearch(source)
+                }
+            },
+            onMultiSelect = { name, values ->
+                if (viewModel.selectSourceOptions(source.bookSourceUrl, name, values)) {
+                    viewModel.restartSourceSearch(source)
+                }
+            },
+            onReset = { name ->
+                if (viewModel.resetSourceOption(source.bookSourceUrl, name)) {
+                    viewModel.restartSourceSearch(source)
+                }
+            },
         )
         // 横向行: 视频位跟搜索布局 (同 home 区块视频封面卡); 封面渲染走与聚簇模式
         // 同款 coverSlot (书架命中分流缓存区); 书架标记按搜索结果语义显示 (同聚簇模式)
         SectionCoverRow(
-            books = group.books,
+            books = section.books,
             onBookClick = { book, token -> navCallbacks.onBookClick(book, sharedToken = token) },
             onBookLongClick = { book, token -> navCallbacks.onBookClick(book, true, token) },
             isVideoStyle = styleIsVideo,
-            blockId = "search-source-${group.source.bookSourceUrl}",
+            blockId = "search-source-${source.bookSourceUrl}",
             coverSlot = coverSlot,
             inBookshelf = viewModel::isInBookShelf,
         )

@@ -43,6 +43,8 @@
 -keep,allowoptimization @androidx.annotation.Keep class * { *; }
 # AnalyzeRuleCore 下沉 commonMain 后无法用 androidx @Keep (无 common 变体), 按类名 keep (JS 反射调用其方法)
 -keep,allowoptimization class io.legado.app.model.analyzeRule.AnalyzeRuleCore { *; }
+# 书源可通过 Packages 显式调用 SSLHelper 的 unsafe SSL 接口; 保留类名与属性 getter。
+-keep class io.legado.app.help.http.SSLHelper { *; }
 
 # JS 反射 keep 规则随 :shared 删除已按类归属迁至 core/data/foundation 各自
 # consumer-rules.pro（按类归属拆到 core/data/foundation 三者）；AGP KMP
@@ -88,14 +90,6 @@
 -keep class com.google.zxing.EncodeHintType { *; }
 -keep class com.google.zxing.BarcodeFormat { *; }
 -keep class com.google.zxing.common.BitMatrix { *; }
-# com.github.catvod.* 是 spider jar 的类路径契约面 (壳类/工具/网络, 签名须与 FongMi catvod 一致),
-# 宿主源码只引用少数接线点, 其余成员仅被 jar 直调; 纯 Java 直调面, jar 用法覆盖面不可预判,
-# 不 keep 会被 R8 整库裁光 (release 包 init/取数期 NoClassDefFoundError)。
--keep class com.github.catvod.** { *; }
-# com.google.gson.** 同为 spider jar 运行时契约 (FongMi catvod 以 api 暴露 gson,
-# 生态 jar 可直调), 混淆改名后 jar 按 FQCN 链接即断。
--keep class com.google.gson.** { *; }
-
 ############################
 # 异常类型：保留类名以便堆栈和反射查找
 ############################
@@ -160,18 +154,6 @@
 -dontwarn com.google.re2j.**
 
 ############################
-# AndroidX appcompat 私有 API（ChangeBookSourceDialog / MenuExtensions 反射使用）
-############################
--keepclassmembers class androidx.appcompat.widget.Toolbar {
-    *** mNavButtonView;
-}
--keepnames class androidx.appcompat.view.menu.SubMenuBuilder
--keep class androidx.appcompat.view.menu.MenuBuilder {
-    *** setOptionalIconsVisible(...);
-    *** getNonActionItems();
-}
-
-############################
 # AndroidX documentfile：FileDocExtensions 通过 Class.forName 反射构造
 ############################
 -keep class androidx.documentfile.provider.TreeDocumentFile {
@@ -193,8 +175,13 @@
 ############################
 -keep,allowoptimization class eu.kanade.** { *; }
 -keep,allowoptimization class androidx.preference.** { public protected *; }
-# okhttp3 子包: 上方只有单星 okhttp3.*, 不含 okhttp3.internal 等子包
+# okhttp3 子包: 上方只有单星 okhttp3.*, 不含 okhttp3.internal 等子包;
+# 覆盖 okhttp3.zstd.Zstd / okhttp3.brotli.Brotli(BrotliInterceptor) (官方 okhttp-zstd/okhttp-brotli 工件)
 -keep,allowoptimization class okhttp3.** { public protected *; }
+# 扩展按固定类名调用纯 Java zstd 的 Okio 桥。
+-keep,allowoptimization class com.squareup.zstd.okio.OkioZstd { public *; }
+# ZIP 的 zstd 解码通过工厂注入；Commons 的可选 JNI 后端不随包分发。
+-dontwarn com.github.luben.zstd.**
 
 ############################
 # @file:JvmName 合成类跨模块引用加固（顶级 Kotlin 函数宿主类）

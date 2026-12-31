@@ -49,3 +49,6 @@ replay_pid*.log
 *.jks
 *.keystore
 /app/key.jks
+# 兼容包构建产物
+compat-pack/
+__pycache__/

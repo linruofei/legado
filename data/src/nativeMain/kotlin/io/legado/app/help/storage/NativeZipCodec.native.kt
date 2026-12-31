@@ -1,6 +1,7 @@
 package io.legado.app.help.storage
 
 import io.legado.app.exception.SecurityException
+import io.legado.app.utils.crc32
 import io.legado.app.utils.File
 
 /**
@@ -183,19 +184,6 @@ object NativeZipCodec {
             }
             File(destPath).writeBytes(entryData)
         }
-    }
-
-    /**
-     * 解压 zip 字节数组为 `entryName -> bytes` 映射 (目录 entry 跳过)。
-     *
-     * 等价 jvmAndAndroidMain 端 `ZipInputStream` 全量读入内存, 供 [unzipEpubEntries] 使用。
-     */
-    fun unzipToMap(zipData: ByteArray): Map<String, ByteArray> {
-        val result = LinkedHashMap<String, ByteArray>()
-        forEachEntry(zipData) { entryName, entryData ->
-            if (entryData != null) result[entryName] = entryData
-        }
-        return result
     }
 
     /**
@@ -582,15 +570,6 @@ object NativeZipCodec {
     // 工具函数
     // ============================================================
 
-    /** CRC-32 (IEEE 802.3), 查表法, 与 java.util.zip.CRC32 / zlib crc32 一致。 */
-    private fun crc32(data: ByteArray, offset: Int = 0, length: Int = data.size): Int {
-        var crc = 0xFFFFFFFF.toInt()
-        for (i in offset until offset + length) {
-            crc = CRC_TABLE[(crc xor data[i].toInt()) and 0xFF] xor (crc ushr 8)
-        }
-        return crc xor 0xFFFFFFFF.toInt()
-    }
-
     private fun writeU16LE(buf: ByteBuilder, value: Int) {
         buf.add(value and 0xFF)
         buf.add((value ushr 8) and 0xFF)
@@ -643,14 +622,6 @@ object NativeZipCodec {
     /** 单个位置最多回溯的候选数, 压缩率与耗时的折中。 */
     private const val MAX_CHAIN = 128
 
-    /** CRC-32 查表 (多项式 0xEDB88320, 反射形式)。 */
-    private val CRC_TABLE = IntArray(256) { i ->
-        var c = i
-        repeat(8) {
-            c = if (c and 1 != 0) 0xEDB88320.toInt() xor (c ushr 1) else c ushr 1
-        }
-        c
-    }
 
     // DEFLATE 长度码 (sym 257-285): 基础长度 + 额外位数
     private val LENGTH_BASE = intArrayOf(

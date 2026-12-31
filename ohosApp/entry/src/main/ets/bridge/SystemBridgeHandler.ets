@@ -23,7 +23,7 @@ import { UIContext } from '@ohos.arkui.UIContext';
  *   [handleOpenUrl] → context.startAbility(Want.uri=url)
  *
  * # 设计说明
- * - 与 ImageBridgeHandler / CryptoBridgeHandler / HttpBridgeHandler 不同, 本 handler 是
+ * - 与 ImageBridgeHandler / CryptoBridgeHandler 不同, 本 handler 是
  *   fire-and-forget (无 requestId, 无结果回送), 与 Toast/Notification 同模式。
  * - showToast 之前在 EntryAbility.ets 内联实现 (registerToastCallback 回调内), 现抽出至此 handler
  *   统一管理 system 桥接 (与 ImageBridge 等保持一致结构, 便于维护)。
@@ -87,6 +87,11 @@ export function handleShowToast(json: string): void {
   }
 }
 
+function showOpenUrlFailedToast(): void {
+  const payload: ToastPayload = { message: '无法打开', durationMs: 2000 };
+  handleShowToast(JSON.stringify(payload));
+}
+
 /**
  * 处理 openUrl 请求 (由 EntryAbility 注册的 tsfn 回调调用)。
  *
@@ -102,6 +107,7 @@ export function handleOpenUrl(json: string): void {
     const payload = JSON.parse(json) as OpenUrlPayload;
     if (abilityContext == null) {
       console.error('[SystemBridge] openUrl failed: abilityContext not initialized, url=' + payload.url);
+      showOpenUrlFailedToast();
       return;
     }
     const want: Want = {
@@ -113,8 +119,10 @@ export function handleOpenUrl(json: string): void {
     }
     abilityContext.startAbility(want).catch((err: Error) => {
       console.error('[SystemBridge] startAbility failed: ' + JSON.stringify(err) + ', url=' + payload.url);
+      showOpenUrlFailedToast();
     });
   } catch (e) {
     console.error('[SystemBridge] openUrl failed: ' + JSON.stringify(e) + ', json=' + json);
+    showOpenUrlFailedToast();
   }
 }

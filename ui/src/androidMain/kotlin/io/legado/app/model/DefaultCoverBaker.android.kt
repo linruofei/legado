@@ -5,6 +5,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.os.Build
+import androidx.core.graphics.createBitmap
 import java.io.ByteArrayOutputStream
 
 /**
@@ -23,8 +25,13 @@ internal actual fun bakeDefaultCoverBytes(
     }
     try {
         val out = ByteArrayOutputStream()
-        @Suppress("DEPRECATION")
-        baked.compress(Bitmap.CompressFormat.WEBP, 85, out)
+        val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+        baked.compress(format, 85, out)
         out.toByteArray()
     } finally {
         if (baked !== src) baked.recycle()
@@ -37,7 +44,7 @@ internal actual fun bakeDefaultCoverBytes(
  */
 private fun Bitmap.cropTo(width: Int, height: Int, alignY: Float): Bitmap {
     if (this.width == width && this.height == height) return this
-    val result = Bitmap.createBitmap(width, height, config ?: Bitmap.Config.ARGB_8888)
+    val result = createBitmap(width, height, config ?: Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
     val scale = maxOf(width.toFloat() / this.width, height.toFloat() / this.height)
     val dx = (width - this.width * scale) / 2f

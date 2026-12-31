@@ -1,6 +1,7 @@
 package io.legado.app.ui
 
 import io.legado.app.ui.video.VideoDirect
+import io.legado.app.ui.audio.AudioDirect
 import io.legado.app.constant.AppLog
 import kotlin.concurrent.Volatile
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -23,7 +24,13 @@ import io.legado.app.help.book.bookshelfJson
 import io.legado.app.help.book.effectiveBookSaveDir
 import io.legado.app.help.book.getExportFileName
 import io.legado.app.help.book.isImage
+import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.file.OhosDirAuthorizations
+import io.legado.app.help.file.OhosFilePickerException
+import io.legado.app.help.file.copyDocumentTo
+import io.legado.app.help.file.releasePickedDir
+import io.legado.app.help.media.OhosMediaNotificationController
 import io.legado.app.help.copyToClipboard as copyTextToClipboard
 import io.legado.app.help.readFromClipboard
 import io.legado.app.help.openURL
@@ -53,7 +60,6 @@ import io.legado.app.ui.compose.platform.syncGetString
 import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppOverlay
 import io.legado.app.ui.root.BookRef
-import io.legado.app.ui.root.ImportConfirmAction
 import io.legado.app.ui.root.ImportStageHost
 import io.legado.app.ui.root.confirmUnknownFile
 import io.legado.app.ui.root.PickedFile
@@ -67,8 +73,11 @@ import io.legado.app.ui.widget.dialog.WaitDialogHandle
 import io.legado.app.utils.File
 import io.legado.app.utils.KS_JSON
 import io.legado.app.utils.ScreenInfoProviders
+import io.legado.app.utils.ignoreError
+import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.toExportJsonText
 import io.legado.app.web.WebServerManager
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -96,6 +105,9 @@ import kotlinx.serialization.encodeToString
 object OhosPlatformCapabilities : NativePlatformCapabilities {
     private val scope = CoroutineScope(SupervisorJob() + IoDispatcher)
 
+    /** 分享/投递物化的请求序号: 临时目录按请求独占, 同名文件互不覆盖。 */
+    private val sharedImportSequence = atomic(0L)
+
     /**
      * 待分发的文件关联任务: 能力面只投递, 消费在主窗口组合内 (MainOhos)。
      *
@@ -115,6 +127,19 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     }
 
     override val capabilityScope: CoroutineScope get() = scope
+
+    // 鸿蒙跨应用歌词只走系统 AVSession 歌词组件 (API 23+), 不支持 SYSTEM_FLOAT_WINDOW/
+    // PiP 替代; 是否可用由 ArkTS isDesktopLyricSupported 查询回投, 未确认前入口隐藏。
+    override val audioLyricOverlaySupported: Boolean
+        get() = OhosMediaNotificationController.desktopLyricSupported
+    override val audioLyricOverlaySupportFlow: StateFlow<Boolean>
+        get() = OhosMediaNotificationController.desktopLyricSupportFlow
+    override fun hasAudioLyricOverlayPermission(): Boolean = true
+
+    // 组件窗口和样式都由系统绘制, 应用只能选择 LRC 文本内容
+    override val audioLyricOverlayWidthSupported: Boolean get() = false
+    override val audioLyricOverlayVisualStyleSupported: Boolean get() = false
+    override val audioLyricOverlayStyleInAppMenu: Boolean get() = true
 
     /**
      * 保存日志到书籍保存位置 (对照原版 `AboutFragment.saveLog` 的三段式: 未设置则提示中止、
@@ -217,6 +242,13 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     /** 引擎保存后重载正在播放的朗读 (与 iOS 同语义, 对照 ReadAloudConfigDialog 保存后的重建)。 */
     override fun onHttpTtsEdited(engine: HttpTTS) {
         if (OhosReadAloudHost.isRun && defaultTtsEngineConfig() == engine.id.toString()) {
+            // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
+            OhosReadAloudHost.play(play = !OhosReadAloudHost.isPause)
+        }
+    }
+
+    override fun onTtsEngineChanged() {
+        if (OhosReadAloudHost.isRun) {
             // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
             OhosReadAloudHost.play(play = !OhosReadAloudHost.isPause)
         }
@@ -348,54 +380,6 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     override suspend fun openLocalFileWithSystem(path: String) {
         withContext(Dispatchers.Main) {
             services.sharing.shareFile(path, "application/octet-stream")
-        }
-    }
-
-    // 对照 RemoteBookActivity.startRead 的 archive 分支 + Android startReadRemoteArchive:
-    // 在有效书籍保存目录里找已下载的压缩包 (目录与 NativeFileBookAccessor 同源),
-    // 找到就交文件关联分发链 (与 NativeImportBook.openReader 同口径走直接导入),
-    // 没找到就弹确认框由调用方重新下载后重试。
-    override fun startReadRemoteArchive(
-        fileName: String,
-        scope: CoroutineScope,
-        stages: ImportStageHost,
-        onNeedDownload: () -> Unit,
-    ) {
-        // 请求作用域持有本次阅读: 页面/调用方真退即停止分发
-        scope.launch {
-            // 与 NativeFileBookAccessor 的有效书籍保存目录同源 (用户在"书籍保存位置"选定);
-            // 选定目录在沙盒外, 存在性检查与整段分发都先激活既有目录授权
-            withContext(IoDispatcher) {
-                val dir = effectiveBookSaveDir()
-                if (dir != null) {
-                    val path = "$dir/$fileName"
-                    // 一次授权取值: 存在性检查与后续分发用同一个规范化路径 (不重复激活)
-                    val authorizedPath = runCatching {
-                        withLocalDirAccess(path) { scopedPath -> scopedPath.takeIf { File(it).exists() } }
-                    }.getOrNull()
-                    if (authorizedPath != null) {
-                        // 分发是挂起函数, 不能塞进 withLocalDirAccess 的非挂起块
-                        FileAssociationDispatch.dispatch(
-                            authorizedPath,
-                            onUnknownFile = { name ->
-                                stages.confirmUnknownFile(
-                                    title = syncGetString("draw"),
-                                    message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
-                                    okText = syncGetString("ok"),
-                                )
-                            },
-                        )
-                        return@withContext
-                    }
-                }
-                // 缺包确认: 阶段归本页请求 (挂起等真回执, 不用系统确认桥)
-                val action = stages.confirm(
-                    title = syncGetString("draw"),
-                    message = syncGetString("archive_not_found"),
-                    okText = syncGetString("ok"),
-                )
-                if (action == ImportConfirmAction.Ok) onNeedDownload()
-            }
         }
     }
 
@@ -788,52 +772,23 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     override fun openImportFile(filePath: String) {
         offerAssociationFile { stages ->
             withContext(IoDispatcher) {
-                // 系统投递进来的是文档授权体 URI (`file://docs/...`): 共享转换按 RFC 8089 把 `docs`
+                // 文档授权体 URI (`file://docs/...`): 共享转换按 RFC 8089 把 `docs`
                 // 当网络主机段, 得出 `//docs/storage/...` 这种设备上不存在的形态 —— 先折回存储挂载点
                 // 真实路径再交分发链 (与 ArkTS 媒体桥折回视频地址同一规则)
                 val mountPath = filePath.docsUriToMountPath()
-                if (mountPath == filePath) {
-                    FileAssociationDispatch.dispatch(
-                        filePath,
-                        onUnknownFile = { name ->
-                            stages.confirmUnknownFile(
-                                title = syncGetString("draw"),
-                                message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
-                                okText = syncGetString("ok"),
-                            )
-                        },
-                    )
-                    return@withContext
-                }
-                // 系统投递的文件只有临时读许可 (未持久化, 无法 activatePermission): 按本次导入登记成
-                // 进程内临时访问; 普通书先复制进沙盒再分发, 长期引用不指向临时许可 (重启/退后台后必失效)
-                val fileName = mountPath.substringAfterLast('/')
-                val isVideo = VideoDirect.targetFor(mountPath, title = fileName) != null
-                if (isVideo) {
-                    // 视频体积大且播放链直接使用地址: 不执行 K 侧字节读取, 无需登记
-                    // OhosTransientFileAccess (该表只服务 FileBookAccessor 的授权旁路)
-                    FileAssociationDispatch.dispatch(
-                        mountPath,
-                        onUnknownFile = { name ->
-                            stages.confirmUnknownFile(
-                                title = syncGetString("draw"),
-                                message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
-                                okText = syncGetString("ok"),
-                            )
-                        },
-                    )
-                } else {
-                    // 仅普通书在复制/分发期间需要 K 侧临时读取旁路; 本批次结束即注销
-                    OhosTransientFileAccess.remember(mountPath)
-                    try {
-                        // 资格取当前分发 coroutine (任务投主窗口队列随窗口存亡), 取消不留孤儿长期副本
-                        val durable = TempBookPersistence.persist(
-                            mountPath,
-                            fileName,
-                            currentCoroutineContext()[Job],
-                        )
+                if (mountPath != filePath) {
+                    // 系统投递的文件只有临时读许可 (未持久化, 无法 activatePermission): 按本次导入登记成
+                    // 进程内临时访问; 普通书先复制进沙盒再分发, 长期引用不指向临时许可 (重启/退后台后必失效)
+                    val fileName = mountPath.substringAfterLast('/')
+                    val isVideo = VideoDirect.targetFor(mountPath, title = fileName) != null
+                    // 音频同视频: 播放键直接使用入参地址 (native 侧 fs.openSync 吃绝对路径/URI),
+                    // 不执行 K 侧字节读取, 也不落书籍副本 —— 外部音频不得导成一本书。
+                    val isAudio = AudioDirect.targetFor(mountPath, title = fileName) != null
+                    if (isVideo || isAudio) {
+                        // 视频/音频体积大且播放链直接使用地址: 不执行 K 侧字节读取, 无需登记
+                        // OhosTransientFileAccess (该表只服务 FileBookAccessor 的授权旁路)
                         FileAssociationDispatch.dispatch(
-                            durable,
+                            mountPath,
                             onUnknownFile = { name ->
                                 stages.confirmUnknownFile(
                                     title = syncGetString("draw"),
@@ -842,11 +797,145 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
                                 )
                             },
                         )
-                    } finally {
-                        OhosTransientFileAccess.forget(mountPath)
+                    } else {
+                        // 外部打开普通文件不提前拷贝: 登记进程内临时读许可后零拷贝打开;
+                        // 仅当未打开指向本路径的未入架临时书 (如 JSON/压缩包/失败/取消) 时立即注销,
+                        // 打开临时书后保留至退出丢弃或入架迁移时由 releaseTransientBook 注销。
+                        OhosTransientFileAccess.remember(mountPath)
+                        var keepTransientAccess = false
+                        try {
+                            val expectedRef = "file://" + File(mountPath).absolutePath
+                            val opened = FileAssociationDispatch.dispatch(
+                                mountPath,
+                                onUnknownFile = { name ->
+                                    stages.confirmUnknownFile(
+                                        title = syncGetString("draw"),
+                                        message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
+                                        okText = syncGetString("ok"),
+                                    )
+                                },
+                            )
+                            keepTransientAccess = opened != null &&
+                                opened.isNotShelf &&
+                                opened.bookUrl == expectedRef
+                        } finally {
+                            if (!keepTransientAccess) {
+                                OhosTransientFileAccess.forget(mountPath)
+                            }
+                        }
                     }
+                    return@withContext
+                }
+                if (filePath.startsWith("file://")) {
+                    // 非 docs 的 file:// 地址: 分享面板/其它应用投来的授权体 URI,
+                    // 经 FD 物化后分发 (docs 形态已被上方折回早退, 不会到这里)
+                    dispatchSharedFileUri(filePath, stages)
+                    return@withContext
+                }
+                FileAssociationDispatch.dispatch(
+                    filePath,
+                    onUnknownFile = { name ->
+                        stages.confirmUnknownFile(
+                            title = syncGetString("draw"),
+                            message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
+                            okText = syncGetString("ok"),
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * 非 docs 授权体 URI (分享面板/其它应用投来的 file:// 地址) 的物化分发。
+     *
+     * 这类地址没有可折回的 POSIX 挂载路径, K 侧无法直接读, 经既有 FD 复制原语
+     * ([copyDocumentTo], ArkTS 侧 fs.openSync(uri) + fs.copyFile 流式, 不整份进内存)
+     * 物化到沙盒缓存, 再按既有导入链落长期副本后分发 (与 docs 分支同构)。物化只服务
+     * 书籍/压缩类文件: 视频已由 MIME 提示在路由层直投、带视频扩展名的地址由共享分发在
+     * 嗅探层直投, 都不会走到这里。
+     *
+     * 来源名取自 URI 末段 (官方分享 uri 契约 = 应用/用户文件 URI, 末段即文件名);
+     * 来源名为空时本端无从处置, 如实报原因, 不生成替代名。名称解码后若越出本次
+     * 临时目录 (含路径分隔符) 用现成 [File] 归属判定拒绝, 不落盘。无后缀的合法
+     * 来源名不做拒绝, 交既有未知文件确认流程处置。
+     *
+     * 取消/失败语义与文件选择物化 ([io.legado.app.help.file.pickDocuments] 消费侧) 一致:
+     * 取消即删本次临时目录并上抛; 通道失效 (窗口销毁) 不删 (复制 FD 仍在 IO, 由 ETS 在
+     * 真实终结后按目录回收); 其余真实失败删临时目录后向用户报出原因。
+     */
+    private suspend fun dispatchSharedFileUri(uri: String, stages: ImportStageHost) {
+        val name = uri.substringAfterLast('/').substringBefore('?')
+            .percentDecode()
+        if (name.isBlank()) {
+            AppLog.put("投递地址无来源文件名, 不进入导入链: $uri")
+            Toasters.get().toast("无法识别分享的文件")
+            return
+        }
+        val dir = File(
+            AppFilesDirs.get().cacheDir,
+            "associationImport/share-${systemCurrentTimeMillis()}-${sharedImportSequence.incrementAndGet()}",
+        )
+        val temp = File(dir, name)
+        if (temp.parentFile?.absolutePath != dir.absolutePath) {
+            AppLog.put("投递地址的文件名越出本次临时目录, 拒绝处理: $uri")
+            Toasters.get().toast("无法识别分享的文件")
+            return
+        }
+        var channelClosed = false
+        try {
+            currentCoroutineContext().ensureActive()
+            val copied = copyDocumentTo(uri, temp.path, currentCoroutineContext()[Job])
+            // 复制回执已终结 (awaitOnCancel 契约: 运行中 FD 已关闭, 目录可安全回收):
+            // 回执后先核消费资格 —— 父已撤销时取消上抛, 不提示读取失败; 目录由 finally 回收
+            currentCoroutineContext().ensureActive()
+            if (!copied) {
+                error("文件读取通道未就绪")
+            }
+            // 非 docs 分享 URI 无 POSIX 挂载路径，先落缓存暂存目录供临时阅读，退出丢弃即删；
+            // 未打开指向该暂存文件的临时书 (JSON/压缩包/取消/失败) 时立即回收。
+            val staged = TempBookPersistence.stageTemporary(temp.path, name, currentCoroutineContext()[Job])
+            val expectedRef = "file://" + File(staged).absolutePath
+            var keepStaged = false
+            try {
+                val opened = FileAssociationDispatch.dispatch(
+                    staged,
+                    onUnknownFile = { fileName ->
+                        stages.confirmUnknownFile(
+                            title = syncGetString("draw"),
+                            message = "无法识别的文件: $fileName\n是否按书籍文件尝试导入？",
+                            okText = syncGetString("ok"),
+                        )
+                    },
+                )
+                keepStaged = opened != null && opened.isNotShelf && opened.bookUrl == expectedRef
+            } finally {
+                if (!keepStaged) {
+                    TempBookPersistence.deleteStagedTemporary(staged)
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: OhosFilePickerException) {
+            if (e.channelClosed) {
+                // 通道失效只结算消费: 运行中的复制仍持有目标 FD, 由 ETS 在 IO 真实终结后
+                // 按目录回收, 这里不能先删
+                channelClosed = true
+                releasePickedDir(dir.path, temp.path)
+                throw e
+            }
+            // 错误回执与取消并发: 先核消费资格, 取消上抛不当读取失败提示
+            currentCoroutineContext().ensureActive()
+            val message = "无法读取分享的文件: ${e.message}"
+            AppLog.put(message, e)
+            Toasters.get().toast(message)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            val message = "无法读取分享的文件: ${e.message}"
+            AppLog.put(message, e)
+            Toasters.get().toast(message)
+        } finally {
+            if (!channelClosed) ignoreError { dir.deleteRecursively() }
         }
     }
 
@@ -868,10 +957,18 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     // 对照 Android onPickFolder / selectFolder.launch;
     // 复用 OhosPlatformServices.pickDirectory (DocumentViewPicker 选目录 + 授权持久化 +
     // fileUri 官方转换, 记入授权表供重启后激活), 用户取消/桥接未就绪返回 null 保持原目录不动,
-    // 真实失败原异常上抛; 目录按 [DirUsage.BookTree] 登记 (导入页浏览与导入的都是书籍文件)
+    // 真实失败记日志并提示; 目录按 [DirUsage.BookTree] 登记 (导入页浏览与导入的都是书籍文件)
     override fun pickImportFolder() {
         scope.launch {
-            val path = services.files.pickDirectory(DirUsage.BookTree) ?: return@launch
+            val path = try {
+                services.files.pickDirectory(DirUsage.BookTree)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.put("导入目录选择器打开失败: ${e.message}", e)
+                Toasters.get().toast("无法打开目录选择器: ${e.message ?: e}")
+                return@launch
+            } ?: return@launch
             // 真实回执到手后的消费资格核验: 已取消不换根 (记授权已在选目录消费点拦截)
             currentCoroutineContext().ensureActive()
             NativeImportBook.setRoot(path)

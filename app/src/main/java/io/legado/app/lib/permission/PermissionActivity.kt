@@ -7,9 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
 import io.legado.app.base.ComposeDialog
@@ -22,7 +22,7 @@ import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-class PermissionActivity : AppCompatActivity() {
+class PermissionActivity : ComponentActivity() {
 
     private var rationaleDialog: ComposeDialog? = null
 
@@ -147,6 +147,18 @@ class PermissionActivity : AppCompatActivity() {
                     }
                 }
             }
+
+            Request.TYPE_REQUEST_OVERLAY -> showSettingDialog(permissions, rationale) {
+                try {
+                    val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                    intent.data = "package:$packageName".toUri()
+                    settingActivityResult.launch(intent)
+                } catch (e: Exception) {
+                    AppLog.put("请求悬浮窗权限出错\n$e", e, true)
+                    resultCallback()?.onError(e)
+                    finish()
+                }
+            }
         }
         // 对话框已关闭、Activity 仍可见时 (从系统设置页返回等), 返回键 = 取消权限请求,
         // 语义对齐 showSettingDialog 的 onCancelled: 回调拒绝结果 + finish。
@@ -223,6 +235,13 @@ class PermissionActivity : AppCompatActivity() {
                 )
                 finish()
             }
+        }
+        try {
+            resultCallback()?.onRequestPermissionShown()
+        } catch (e: Exception) {
+            rationaleDialog?.dismiss()
+            resultCallback()?.onError(e)
+            finish()
         }
     }
 

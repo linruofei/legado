@@ -1,12 +1,25 @@
 package io.legado.app.help.storage
 
 import io.legado.app.constant.PreferKey
+import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.i18n.AppStringKey
 import io.legado.app.help.i18n.appString
 import io.legado.app.utils.GSON
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.toJson
+
+/** 选择性备份的内容分类; [key] 为排除列表中的持久化标识。 */
+enum class BackupCategory(val key: String) {
+    BOOKSHELF("bookshelf"),
+    BOOKMARK("bookmark"),
+    READ_RECORD("readRecord"),
+    BOOK_SOURCE("bookSource"),
+    RULES("rules"),
+    SEARCH_HISTORY("searchHistory"),
+    SETTINGS("settings"),
+    IMAGES("images"),
+}
 
 /**
  * 备份配置 (KMP 共享版, 替代 app 端 [io.legado.app.help.storage.BackupConfig])。
@@ -55,15 +68,13 @@ object BackupConfigShared {
     private const val coverConfigKey = "coverConfig"
     private const val localBookKey = "localBook"
 
-    //配置忽略key
+    //配置忽略key (与 ignoreTitle 按下标逐项对应)
     val ignoreKeys = arrayOf(
         readConfigKey,
         PreferKey.themeMode,
         themeConfigKey,
         coverConfigKey,
         PreferKey.bookshelfLayout,
-        PreferKey.bookshelfFixedWidthMode,
-        PreferKey.bookshelfGridWidth,
         PreferKey.threadCount,
         localBookKey
     )
@@ -86,10 +97,16 @@ object BackupConfigShared {
         PreferKey.defaultBookTreeUri,
         PreferKey.webDavDeviceName,
         PreferKey.launcherIcon,
-        PreferKey.bitmapCacheSize,
         PreferKey.webServiceWakeLock,
         PreferKey.readAloudWakeLock,
         PreferKey.audioPlayWakeLock,
+        // 浮窗位置只在本机坐标系里成立, 不随配置迁移
+        PreferKey.audioLyricOverlayX,
+        PreferKey.audioLyricOverlayY,
+        // 莫奈派生色层由本机壁纸随时重建, 不随备份迁移
+        PreferKey.monetColorPalette,
+        // 备份内容范围按设备独立保留, 不被恢复覆盖
+        PreferKey.backupExclude,
         "useZhLayout"
     )
 
@@ -126,7 +143,9 @@ object BackupConfigShared {
         PreferKey.cNBackground,
         PreferKey.cNBBackground,
         PreferKey.bgImageN,
-        PreferKey.bgImageNBlurring
+        PreferKey.bgImageNBlurring,
+        // 莫奈取色开关属主题行为, 勾选忽略主题配置时一并跳过
+        PreferKey.monetWallpaperFollow
     )
 
     private val coverPrefKeys = arrayOf(
@@ -162,7 +181,7 @@ object BackupConfigShared {
             ignoreCoverConfig && coverPrefKeys.contains(key) -> false
             PreferKey.themeMode == key && ignoreThemeMode -> false
             (key == PreferKey.bookshelfLayout || key == PreferKey.bookshelfFixedWidthMode || key == PreferKey.bookshelfGridWidth) && ignoreBookshelfLayout -> false
-            PreferKey.threadCount == key && ignoreThreadCount -> false
+            (key == PreferKey.threadCount || key == PreferKey.defaultConcurrentRate) && ignoreThreadCount -> false
             else -> true
         }
     }
@@ -181,6 +200,19 @@ object BackupConfigShared {
         get() = ignoreConfig[PreferKey.threadCount] == true
     val ignoreLocalBook: Boolean
         get() = ignoreConfig[localBookKey] == true
+
+    fun excludedBackupCategories(): Set<String> =
+        PreferenceProviders.get().getString(PreferKey.backupExclude)
+            .split(',')
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+    fun isBackupCategoryEnabled(category: BackupCategory): Boolean =
+        category.key !in excludedBackupCategories()
+
+    fun setExcludedBackupCategories(excluded: Set<String>) {
+        PreferenceProviders.get().putString(PreferKey.backupExclude, excluded.joinToString(","))
+    }
 
     fun saveIgnoreConfig() {
         val json = GSON.toJson(ignoreConfig)

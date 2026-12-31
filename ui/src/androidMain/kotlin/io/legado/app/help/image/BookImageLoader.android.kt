@@ -16,6 +16,7 @@ import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.size.Precision
 import coil3.size.Scale
+import coil3.memory.MemoryCache
 import coil3.toBitmap
 import io.legado.app.help.FileUtilsCommon
 import io.legado.app.help.config.resolveImagePath
@@ -52,6 +53,20 @@ class AndroidBookImageLoader(
 
     private val imageLoader: ImageLoader by lazy { androidBookImageLoader(context) }
 
+    /** 本加载器真实请求所用的内存缓存 (封面复用与请求共用同一份)。 */
+    internal val requestMemoryCache: MemoryCache? get() = imageLoader.memoryCache
+
+
+    override fun peekRegisteredCoverByUrl(url: String): ImageBitmap? =
+        currentCoverReuseStore()?.let { CoverReuseEntry.peekByUrl(it, url) }
+
+    override fun peekRegisteredCover(url: String, origin: String?, persistent: Boolean?): ImageBitmap? =
+        currentCoverReuseStore()?.let { CoverReuseEntry.peekQualified(it, url, origin, persistent) }
+
+    override fun clearRegisteredCovers() {
+        currentCoverReuseStore()?.clearCoverEntries()
+    }
+
     override fun loadImage(
         url: String,
         sourceOrigin: String?,
@@ -82,6 +97,17 @@ class AndroidBookImageLoader(
         widthPx: Int,
         heightPx: Int,
     ): ImageBitmap? = execute(url, sourceOrigin, widthPx, heightPx, persistent = true)
+
+    override suspend fun loadCoverForReuseOrNull(
+        url: String,
+        sourceOrigin: String?,
+        widthPx: Int,
+        heightPx: Int,
+        persistent: Boolean,
+    ): ImageBitmap? {
+        coverReuseStoreForWrite(context)
+        return execute(url, sourceOrigin, widthPx, heightPx, persistent, coverReuse = true)
+    }
 
     /**
      * Android 12 (API 31) 以下框架的模糊修饰符无效, 在加载后一次性算好模糊。
@@ -152,9 +178,10 @@ class AndroidBookImageLoader(
         widthPx: Int,
         heightPx: Int,
         persistent: Boolean,
+        coverReuse: Boolean = false,
     ): ImageBitmap? =
         BookImageLoadDedup.singleFlight(
-            "${url}\u0000${sourceOrigin ?: ""}\u0000${widthPx}x$heightPx\u0000$persistent"
+            "${url}\u0000${sourceOrigin ?: ""}\u0000${widthPx}x$heightPx\u0000$persistent\u0000$coverReuse\u0000${coverReuse && sourceOrigin == null}"
         ) {
             // 手动封面 (图集引用) 优先读缓存烘焙产物, 减轻大图原图解码
             val displayUrl = resolveCoverBakedForDisplay(url, widthPx, heightPx)
@@ -162,6 +189,10 @@ class AndroidBookImageLoader(
                 .data(displayUrl)
                 .sourceOrigin(sourceOrigin)
                 .apply {
+                    if (coverReuse) {
+                        CoverReuseCacheKey.extras(url, sourceOrigin, persistent)
+                            .forEach { (key, value) -> memoryCacheKeyExtra(key, value) }
+                    }
                     if (persistent) {
                         diskCacheKey(coverDiskCacheKey(url))
                     }
@@ -173,9 +204,15 @@ class AndroidBookImageLoader(
                     }
                 }
                 .build()
-            val result = imageLoader.execute(request)
-            val bitmap = (result as? SuccessResult)?.image?.toBitmap() ?: return@singleFlight null
-            bitmap.asImageBitmap()
+            val result = imageLoader.execute(request) as? SuccessResult ?: return@singleFlight null
+            val bitmap = result.image.toBitmap().asImageBitmap()
+            if (coverReuse) {
+                CoverReuseEntry.recordQualified(
+                    coverReuseStoreForWrite(context), url, sourceOrigin, persistent, bitmap,
+                    result.memoryCacheKey?.let { CoilCoverSlot(it, result.image) },
+                )
+            }
+            bitmap
         }
 
 }
@@ -198,6 +235,14 @@ fun androidBookImageLoader(context: Context): ImageLoader =
             sharedImageLoader = it
         }
     }
+
+/**
+ * 读取已建立的请求单例指针 (封面缓存取用所需): 只读现指针, 不建库、不取 Context。
+ *
+ * 与 [BookImageLoaders] 是否注册无关: 通过 [androidBookImageLoader] 或
+ * SingletonImageLoader.Factory 建立的都是这一个实例。
+ */
+internal fun existingAndroidBookImageLoader(): ImageLoader? = sharedImageLoader
 
 /**
  * 安卓宿主启动早期注册 [BookImageLoader] 的 actual 实现。
@@ -233,7 +278,6 @@ internal fun buildBookImageLoader(
     context: Context,
     additionalComponents: ComponentRegistry.Builder.() -> Unit = {},
 ): ImageLoader {
-    val sharedClient = OkHttpClientProviders.get().okHttpClient
     return ImageLoader.Builder(context)
         .components {
             // 防盗链 header + URL 重写 + 解密 + 网络层守卫: 书源 header 与 header 规则 JS
@@ -248,7 +292,8 @@ internal fun buildBookImageLoader(
                     networkClient = {
                         ImageGuardNetworkClient(
                             SourceHeaderNetworkClient(
-                                sharedClient.asNetworkClient(),
+                                // 只在实际建网络客户端时取共享实例: 纯缓存用途不初始化网络
+                                OkHttpClientProviders.get().okHttpClient.asNetworkClient(),
                                 ::resolveSourceRequest,
                                 keepCookieJarMarker = true,
                             )
@@ -267,6 +312,7 @@ internal fun buildBookImageLoader(
             }
             additionalComponents()
         }
+        .memoryCache { buildCoverMemoryCache(context) }
         .diskCache {
             buildImageDiskCache(File(context.cacheDir, "image_cache").absolutePath)
         }

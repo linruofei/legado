@@ -7,7 +7,7 @@ import kotlin.concurrent.Volatile
 /**
  * 检测器配置表 —— 换分发渠道只改这里, 各端与 UI 层都不动。
  *
- * 当前四端一律 GitHub Release 侧载 ([GitHubReleaseChecker]), 不上架任何市场。
+ * 当前四端均走 GitHub Release 检测 ([GitHubReleaseChecker]), 不上架任何市场。
  * 未来某端上架时在这里换绑, 例如 iOS 上架 App Store:
  * ```
  * UpdateCheckers.register(UpdatePlatform.IOS, AppStoreChecker(bundleId))
@@ -28,26 +28,27 @@ object UpdateCheckers {
 }
 
 /**
- * 当前端的运行时信息 (平台/版本号/渠道/架构), 由各端启动时注册。
+ * 当前端的运行时信息 (平台/版本号/共存标记/架构), 由各端启动时注册。
  *
  * 关于页"检查更新"入口以 [AppUpdateManager.isAvailable] 为 gate, 未注册的端不显示入口。
- * 当前 Android (App.onCreate) 与 desktop (Main.kt) 已注册; iOS/鸿蒙未注册, 故无此入口
- * (原版也只有 Android 有), 上架或接侧载后在各自宿主入口注册即可。
+ * 当前 Android (App.onCreate)、desktop (DesktopCore) 与 iOS/鸿蒙均已注册;
+ * iOS/鸿蒙只检测不下载, 关于页入口照常显示。
  */
 interface AppUpdateEnvironment {
     val platform: UpdatePlatform
     val currentVersionName: String
-    val currentAppVariant: AppVariant get() = AppVariant.OFFICIAL
+    /** 已安装包是否共存变体; 决定更新时挑普通安装包还是共存安装包。 */
+    val isCoexistPackage: Boolean get() = false
     val supportedAbis: List<String> get() = listOf("arm64")
-    val updateToVariant: String get() = "default_version"
+    val updateToVariant: String get() = "official_version"
 }
 
 /**
  * 检查更新统一入口: 取检测器 → 检测, 平台差异全部收敛在 [UpdateCheckers]。
  *
  * 只负责"查有没有新版本"。拿到新版本后怎么装不再分层 ——
- * 四端一律交 [io.legado.app.model.Download.start] 下载 (对齐原版 UpdateDialog 的
- * menu_download → DownloadService), 下载完成后的安装/定位由各端下载实现自己收尾。
+ * Android/桌面交 [io.legado.app.model.Download.start] 下载 (对齐原版 UpdateDialog 的
+ * menu_download → DownloadService); iOS/鸿蒙不提供应用内下载, 弹窗只保留浏览器打开发布页。
  */
 object AppUpdateManager {
 
@@ -75,11 +76,15 @@ object AppUpdateManager {
         val env = environment ?: return@withContext UpdateCheckResult.Failed(
             IllegalStateException("AppUpdateManager 未注册 AppUpdateEnvironment")
         )
+        val currentVersionName = env.currentVersionName
+        if (currentVersionName.isBlank()) return@withContext UpdateCheckResult.Failed(
+            IllegalStateException("当前版本号不可用")
+        )
         UpdateCheckers.of(env.platform).check(
             UpdateCheckRequest(
                 platform = env.platform,
-                currentVersionName = env.currentVersionName,
-                currentAppVariant = env.currentAppVariant,
+                currentVersionName = currentVersionName,
+                isCoexistPackage = env.isCoexistPackage,
                 updateToVariant = env.updateToVariant,
                 supportedAbis = env.supportedAbis,
             )

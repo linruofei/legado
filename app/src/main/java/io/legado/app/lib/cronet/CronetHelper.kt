@@ -2,10 +2,8 @@
 
 package io.legado.app.lib.cronet
 
-import android.net.http.X509TrustManagerExtensions
 import androidx.annotation.Keep
 import io.legado.app.App
-import io.legado.app.help.http.SSLHelper
 import io.legado.app.help.http.cookieJarHeader
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.utils.LogUtils
@@ -22,42 +20,35 @@ import org.json.JSONObject
 
 internal const val BUFFER_SIZE = 32 * 1024
 
-// unsafeTrustManagerExtensions 依赖 Android 独有的 X509TrustManagerExtensions, 仅 Cronet 使用, 内联于此
-private val unsafeTrustManagerExtensions by lazy {
-    X509TrustManagerExtensions(SSLHelper.unsafeTrustManager)
-}
+private val engineLock = Any()
 
+@Volatile
 private var cronetEngineCache: ExperimentalCronetEngine? = null
+
+@Volatile
 private var cronetEngineInitialized = false
 
 val cronetEngine: ExperimentalCronetEngine?
     get() {
-        if (cronetEngineInitialized) {
-            return cronetEngineCache
-        }
-        synchronized(App.instance) {
-            if (cronetEngineInitialized) {
-                return cronetEngineCache
+        if (cronetEngineInitialized) return cronetEngineCache
+        return synchronized(engineLock) {
+            if (!cronetEngineInitialized) {
+                cronetEngineCache = createCronetEngine()
+                cronetEngineInitialized = true
             }
-            cronetEngineInitialized = true
-            cronetEngineCache = createCronetEngine()
-            return cronetEngineCache
+            cronetEngineCache
         }
     }
+
+internal fun initializeCronetEngineAfterSoDownload(): Boolean = synchronized(engineLock) {
+    if (!cronetEngineInitialized || cronetEngineCache == null) {
+        cronetEngineCache = createCronetEngine()
+        cronetEngineInitialized = true
+    }
+    cronetEngineCache != null
+}
 
 private fun createCronetEngine(): ExperimentalCronetEngine? {
-    runCatching {
-        val x509UtilClass = Class.forName("org.chromium.net.impl.X509Util")
-        val sDefaultTrustManager = x509UtilClass.getDeclaredField("sDefaultTrustManager")
-        sDefaultTrustManager.isAccessible = true
-        sDefaultTrustManager.set(null, unsafeTrustManagerExtensions)
-        val sTestTrustManager = x509UtilClass.getDeclaredField("sTestTrustManager")
-        sTestTrustManager.isAccessible = true
-        sTestTrustManager.set(null, unsafeTrustManagerExtensions)
-    }.onFailure {
-        LogUtils.d("Cronet", "Failed to disable cert verify: ${it.message}")
-    }
-
     val providers = CronetProvider.getAllProviders(App.instance)
 
     // 1. 优先尝试系统原生 HttpEngine (Android 14+) 或其他外部 Provider (GMS 等)
@@ -78,15 +69,14 @@ private fun createCronetEngine(): ExperimentalCronetEngine? {
         }
     }
 
-    // 2. 尝试使用下载的 146 SO
+    // 2. 尝试使用已下载的本版本 SO
     if (CronetLoader.isSoDownloaded()) {
         providers.find { it.name == CronetProvider.PROVIDER_NAME_APP_PACKAGED }?.let { provider ->
             try {
                 val builder = provider.createBuilder() as ExperimentalCronetEngine.Builder
                 builder.applyConfig()
-                builder.setLibraryLoader(CronetLoader)
                 val engine = builder.build()
-                LogUtils.d("Cronet", "Using Downloaded 146 SO")
+                LogUtils.d("Cronet", "Using Downloaded SO")
                 return engine
             } catch (e: Throwable) {
                 LogUtils.d("Cronet", "Downloaded SO build failed: ${e.message}")
@@ -94,8 +84,6 @@ private fun createCronetEngine(): ExperimentalCronetEngine? {
         }
     }
 
-    // 3. 既无系统支持也无 SO，触发预下载
-    CronetLoader.preDownload(null)
     return null
 }
 

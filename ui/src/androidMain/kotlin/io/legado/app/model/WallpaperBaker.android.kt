@@ -11,6 +11,7 @@ import android.view.WindowManager
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntRect
+import androidx.core.graphics.scale
 import io.legado.app.help.writeBytesAtomically
 import io.legado.app.model.AndroidRealScreen.register
 import kotlin.concurrent.Volatile
@@ -75,7 +76,7 @@ private fun decodeRegionTo(srcPath: String, crop: IntRect, targetW: Int, targetH
         decoder.recycle()
     } ?: return null
     return if (cropped.width != targetW || cropped.height != targetH) {
-        val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+        val scaled = cropped.scale(targetW, targetH, true)
         if (scaled !== cropped) cropped.recycle()
         scaled
     } else {
@@ -101,11 +102,16 @@ private fun decodeCenterCropTo(srcPath: String, aspect: Float, maxW: Int, maxH: 
 }
 
 /** WEBP q80 编码写盘; 该函数回收传入位图, 调用方不得再用。 */
-@Suppress("DEPRECATION") // Bitmap.CompressFormat.WEBP: 无损/有损分档要 API 30, 这里保持全版本可用
 private fun writeWebp(bitmap: android.graphics.Bitmap, destPath: String): Boolean {
+    val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Bitmap.CompressFormat.WEBP_LOSSY
+    } else {
+        @Suppress("DEPRECATION")
+        Bitmap.CompressFormat.WEBP
+    }
     val encoded: ByteArray? = try {
         java.io.ByteArrayOutputStream().use { out ->
-            if (bitmap.compress(Bitmap.CompressFormat.WEBP, 80, out)) out.toByteArray() else null
+            if (bitmap.compress(format, 80, out)) out.toByteArray() else null
         }
     } finally {
         bitmap.recycle()
@@ -140,7 +146,6 @@ internal actual fun decodeWallpaper(
     blurred.asImageBitmap()
 }.getOrNull()
 
-@Suppress("DEPRECATION") // Bitmap.CompressFormat.WEBP: 无损/有损分档要 API 30, 这里保持全版本可用
 internal actual fun bakeBlurredImageFile(
     srcPath: String,
     destPath: String,
@@ -206,8 +211,8 @@ private fun decodeSampled(path: String, widthPx: Int, heightPx: Int): Bitmap? {
 
 /**
  * StackBlur 统一入口: 半径钳 1..100, 短边 > [BAKE_MAX_SHORT_SIDE] 先降采样再模糊,
- * 返回工作图不放大。app 端原 BitmapUtils.stackBlur 下沉后的唯一副本 (glide 封面模糊
- * 与壁纸烘焙/兜底共用, 见 [BlurTransformation])。
+ * 返回工作图不放大。app 端原 BitmapUtils.stackBlur 下沉后的唯一副本
+ * (壁纸烘焙/兜底与详情页背景模糊共用)。
  */
 fun stackBlurBitmap(bitmap: android.graphics.Bitmap, radius: Int): android.graphics.Bitmap =
     bitmap.stackBlurBaked(radius)
@@ -222,8 +227,7 @@ internal fun android.graphics.Bitmap.stackBlurBaked(radius: Int): android.graphi
     val shortSide = minOf(width, height)
     val working = if (shortSide > BAKE_MAX_SHORT_SIDE) {
         val scale = BAKE_MAX_SHORT_SIDE.toFloat() / shortSide
-        android.graphics.Bitmap.createScaledBitmap(
-            this,
+        this.scale(
             (width * scale).toInt(),
             (height * scale).toInt(),
             false,

@@ -55,20 +55,11 @@ interface MangaExtensionService {
     /** 信任未签名校验通过的插件 (按包名, 未信任确认弹窗确认后调用)。 */
     fun trust(pkgName: String)
 
-    /** 设置展示语言过滤并触发可用列表重算。 */
-    fun setLanguages(languages: Set<String>)
-
-    /** 设置插件类型过滤 (只作用「可用」列表, 与语言过滤同域) 并持久化。 */
-    fun setKindFilter(filter: MangaExtensionKindFilter)
-
-    /** 设置内容分级过滤 (同 [setKindFilter]) 并持久化。 */
-    fun setContentFilter(filter: MangaContentFilter)
-
     /** 添加插件仓库 (名称与指纹由仓库索引元数据带回)。 */
     suspend fun addRepo(url: String): Result<MangaRepoItem>
 
-    /** 删除插件仓库 (按仓库索引地址 indexUrl)。 */
-    suspend fun removeRepo(indexUrl: String)
+    /** 删除插件仓库 (按仓库索引地址 indexUrl); 删除后重拉剩余仓库索引, 失败经结果报给调用方。 */
+    suspend fun removeRepo(indexUrl: String): Result<Unit>
 
     /**
      * 该插件是否提供自带配置界面 (源实例实现 `eu.kanade.tachiyomi.source.ConfigurableSource`
@@ -81,7 +72,7 @@ interface MangaExtensionService {
      * 读取插件自带配置项快照: 平台侧构造 shim `PreferenceScreen`、调
      * `setupPreferenceScreen(screen)`、再按插件自身 SharedPreferences 回填当前值,
      * 最终转成跨层数据类 [MangaPrefItem] (UI 层不引用 androidx.preference shim)。
-     * 未实现配置契约返回空表。
+     * 插件构造/绑定与快照读取在主线程, 偏好磁盘预读单独在后台域。未实现配置契约返回空表。
      */
     suspend fun buildPreferenceItems(pkgName: String): List<MangaPrefItem> = emptyList()
 
@@ -90,26 +81,27 @@ interface MangaExtensionService {
      * 落插件自身 SharedPreferences (`source_<sourceId>`, 与扩展侧 `keiyoushi.utils.getPreferencesLazy`
      * 同契约), 扩展下次读取即生效。
      */
-    suspend fun setPreferenceValue(pkgName: String, key: String, value: MangaPrefValue) {}
+    suspend fun setPreferenceValue(item: MangaPrefItem, value: MangaPrefValue) {}
 
     /**
      * 点击配置项 (对齐 androidx `Preference.performClick()`): 扩展挂的 `OnPreferenceClickListener`
-     * 返回 true 即消费, 否则走默认 `onClick()` (开关类即切换)。按 [MangaPrefItem.index] 定位 shim 实例。
-     * 未实现配置契约时静默无操作。
+     * 返回 true 即消费, 否则走默认 `onClick()` (开关类即切换)。按 [MangaPrefItem.ref] 定位
+     * shim 实例。未实现配置契约时静默无操作。
      */
-    suspend fun performPreferenceClick(pkgName: String, index: Int) {}
+    suspend fun performPreferenceClick(item: MangaPrefItem) {}
 
     /**
      * 开关类配置项切到 [newValue] (对齐 androidx `TwoStatePreference`): `callChangeListener(newValue)`
      * 通过才 `setChecked` (含持久化), 未挂监听视为通过。
      */
-    suspend fun applyPreferenceChange(pkgName: String, index: Int, newValue: Boolean) {}
+    suspend fun applyPreferenceChange(item: MangaPrefItem, newValue: Boolean) {}
 
     /**
-     * 输入框绑定 (对齐 androidx `EditTextPreference.OnBindEditTextListener` 的触发时机:
-     * 打开输入对话框时回调一次), 让扩展侧的输入框配置照常执行。
+     * 文本项点击路径: 对真实 `EditTextPreference` 先 `performClick()` 一次 (插件点击监听照常
+     * 得到调用), 随后按同一个实际对象返回活编辑会话 ([MangaPrefTextSession] 持实际配置对象,
+     * 绑定/校验/提交全程针对同一对象)。非文本项或句柄不是真实文本项时返回 null。
      */
-    suspend fun bindEditTextPreference(pkgName: String, index: Int) {}
+    suspend fun clickTextEditor(item: MangaPrefItem): MangaPrefTextSession? = null
 
     /**
      * 插件源虚拟行的行首图标: 归属插件包启动图标在应用私有缓存区的文件路径。
@@ -129,12 +121,6 @@ enum class MangaContentWarning { SAFE, MIXED, NSFW }
  * 未装载条目按仓库 kind; 可用条目按所属仓库 kind。
  */
 enum class MangaExtensionKind { MANGA, VIDEO }
-
-/** 插件类型过滤档位 (只作用「可用」列表; [ALL] 不过滤)。 */
-enum class MangaExtensionKindFilter { ALL, MANGA, VIDEO }
-
-/** 内容分级过滤档位 ([NSFW] 档含 MIXED, 与列表 NSFW 角标同判定; [ALL] 不过滤)。 */
-enum class MangaContentFilter { ALL, SAFE, NSFW }
 
 /**
  * 插件声明的源条目 (仓库索引的 `sources[]`; 已装载条目取活源实例, 未装载条目为空表)。
@@ -230,21 +216,15 @@ data class MangaExtensionUiState(
     /** 已装但未装载出源 (未信任/被过滤/失败...), 卸载/信任操作对其生效 */
     val notLoaded: List<MangaExtensionItem> = emptyList(),
     val available: List<MangaExtensionItem> = emptyList(),
-    /** 可用插件的语言全集 (未按语言筛选, 语言 chips 数据源恒完整)。 */
+    /** 可用插件的语言全集 (未按语言筛选, 语言筛选项数据源恒完整)。 */
     val availableLanguages: Set<String> = emptySet(),
-    /** 当前语言筛选 (空集=全部, 单选语义; 语言 chips 选中态与可用列表过滤同源)。 */
-    val selectedLanguages: Set<String> = emptySet(),
-    /** 当前类型筛选 (只作用「可用」列表, 与语言筛选同域同生命周期)。 */
-    val kindFilter: MangaExtensionKindFilter = MangaExtensionKindFilter.ALL,
-    /** 当前内容分级筛选 (同 [kindFilter])。 */
-    val contentFilter: MangaContentFilter = MangaContentFilter.ALL,
     val repos: List<MangaRepoItem> = emptyList(),
     val installSteps: Map<String, MangaInstallState> = emptyMap(),
     /**
-     * 刷新仓库索引中 (点右上角刷新按钮后置位)。
+     * 下拉刷新仓库索引中。
      * 与首屏加载 [loading] 分开持有: 平台 combine 每次发射都会重建整个 state,
      * 若复用 [loading] 会被 combine 立即覆盖回 false (本字段由独立 StateFlow 参与 combine,
-     * 故不会被覆盖)。整页转圈由 `loading || refreshing` 取或呈现。
+     * 故不会被覆盖)。列表下拉指示器按本字段呈现, 首屏只按 [loading] 整页转圈。
      */
     val refreshing: Boolean = false,
 )

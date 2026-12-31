@@ -12,10 +12,12 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActionScope
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.foundation.text.input.TextFieldDecorator
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.material.ExperimentalMaterialApi
@@ -26,18 +28,19 @@ import androidx.compose.material.TextFieldDefaults
 import androidx.compose.material.TextFieldDefaults.indicatorLine
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -51,6 +54,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.takeOrElse
+import io.legado.app.constant.AppLog
 import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 
@@ -88,16 +92,15 @@ fun AppTextField(
     singleLine: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
     minLines: Int = 1,
-    visualTransformation: VisualTransformation = VisualTransformation.None,
+    visualTransformation: OutputTransformation? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     textStyle: TextStyle = LocalTextStyle.current.copy(fontSize = 16.sp),
-    focusRequester: FocusRequester? = null,
+    autoFocus: Boolean = false,
 ) {
-    AppTextFieldCore(
-        value = value,
-        onValueChange = onValueChange,
-        adapter = StringFieldAdapter,
+    AppTextFieldVisual(
+        state = rememberSyncedTextFieldState(value, onValueChange, StringFieldAdapter),
+        decorationText = StringFieldAdapter.text(value),
         modifier = modifier,
         enabled = enabled,
         readOnly = readOnly,
@@ -111,10 +114,62 @@ fun AppTextField(
         maxLines = maxLines,
         minLines = minLines,
         visualTransformation = visualTransformation,
+        inputTransformation = null,
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
         textStyle = textStyle,
-        focusRequester = focusRequester,
+        autoFocus = autoFocus,
+    )
+}
+
+/**
+ * [AppTextField] 的 state-based 窄入口: 活文本与选区直接持有在 [TextFieldState] (调用方
+ * 唯一真源), 无 value/onValueChange 回写环。视觉与受控入口一致。
+ */
+@OptIn(ExperimentalMaterialApi::class)
+@Composable
+fun AppTextField(
+    state: TextFieldState,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    readOnly: Boolean = false,
+    label: String? = null,
+    placeholder: String? = null,
+    leadingIcon: @Composable (() -> Unit)? = null,
+    trailingIcon: @Composable (() -> Unit)? = null,
+    isError: Boolean = false,
+    errorMessage: String? = null,
+    singleLine: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
+    minLines: Int = 1,
+    visualTransformation: OutputTransformation? = null,
+    inputTransformation: InputTransformation? = null,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    textStyle: TextStyle = LocalTextStyle.current.copy(fontSize = 16.sp),
+    autoFocus: Boolean = false,
+) {
+    AppTextFieldVisual(
+        state = state,
+        decorationText = state.text.toString(),
+        modifier = modifier,
+        enabled = enabled,
+        readOnly = readOnly,
+        label = label,
+        placeholder = placeholder,
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+        isError = isError,
+        errorMessage = errorMessage,
+        singleLine = singleLine,
+        maxLines = maxLines,
+        minLines = minLines,
+        visualTransformation = visualTransformation,
+        inputTransformation = inputTransformation,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
+        textStyle = textStyle,
+        autoFocus = autoFocus,
     )
 }
 
@@ -139,16 +194,15 @@ fun AppTextField(
     singleLine: Boolean = false,
     maxLines: Int = Int.MAX_VALUE,
     minLines: Int = 1,
-    visualTransformation: VisualTransformation = VisualTransformation.None,
+    visualTransformation: OutputTransformation? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     textStyle: TextStyle = LocalTextStyle.current.copy(fontSize = 16.sp),
-    focusRequester: FocusRequester? = null,
+    autoFocus: Boolean = false,
 ) {
-    AppTextFieldCore(
-        value = value,
-        onValueChange = onValueChange,
-        adapter = TextFieldValueFieldAdapter,
+    AppTextFieldVisual(
+        state = rememberSyncedTextFieldState(value, onValueChange, TextFieldValueFieldAdapter),
+        decorationText = TextFieldValueFieldAdapter.text(value),
         modifier = modifier,
         enabled = enabled,
         readOnly = readOnly,
@@ -162,22 +216,23 @@ fun AppTextField(
         maxLines = maxLines,
         minLines = minLines,
         visualTransformation = visualTransformation,
+        inputTransformation = null,
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
         textStyle = textStyle,
-        focusRequester = focusRequester,
+        autoFocus = autoFocus,
     )
 }
 
 /**
- * 两个 [AppTextField] 重载的公共实现体, 取值差异全部经 [adapter] 注入。
+ * 三个 [AppTextField] 入口共用的唯一绘制体: [state] 承载活文本与选区, [decorationText] 只供
+ * 装饰盒判定 label 浮动与占位符 (受控入口取调用方声明值, state 入口取库当前文本)。
  */
 @OptIn(ExperimentalMaterialApi::class)
 @Composable
-private fun <T : Any> AppTextFieldCore(
-    value: T,
-    onValueChange: (T) -> Unit,
-    adapter: SyncedFieldAdapter<T>,
+private fun AppTextFieldVisual(
+    state: TextFieldState,
+    decorationText: String,
     modifier: Modifier,
     enabled: Boolean,
     readOnly: Boolean,
@@ -190,14 +245,27 @@ private fun <T : Any> AppTextFieldCore(
     singleLine: Boolean,
     maxLines: Int,
     minLines: Int,
-    visualTransformation: VisualTransformation,
+    visualTransformation: OutputTransformation?,
+    inputTransformation: InputTransformation?,
     keyboardOptions: KeyboardOptions,
     keyboardActions: KeyboardActions,
     textStyle: TextStyle,
-    focusRequester: FocusRequester?,
+    autoFocus: Boolean,
 ) {
+    val focusRequester = remember { FocusRequester() }
+    if (autoFocus) {
+        LaunchedEffect(Unit) {
+            // 不静默吞: 节点未挂载时 requestFocus 会抛, 吞掉就表现为"自动聚焦偶尔不生效"无法定位
+            runCatching { focusRequester.requestFocus() }
+                .onFailure { AppLog.put("输入框自动聚焦失败", it) }
+        }
+    }
     AppTextFieldImpl(
-        modifier = modifier.padding(start = DesignTokens.spacingXs, end = DesignTokens.spacingXs, bottom = DesignTokens.spacingXs),
+        modifier = modifier.padding(
+            start = DesignTokens.spacingXs,
+            end = DesignTokens.spacingXs,
+            bottom = DesignTokens.spacingXs,
+        ),
         isError = isError,
         errorMessage = errorMessage,
     ) {
@@ -211,26 +279,11 @@ private fun <T : Any> AppTextFieldCore(
             fontSize = effectiveFontSize,
             lineHeight = effectiveFontSize * 1.5f,
         )
-        // 新版 TextFieldState API (受控双同步): 用户编辑 → onValueChange;
-        // 外部 value → state (程序化修改)。旧版 value/onValueChange 契约保持不变。
-        // 同步语义见 rememberSyncedTextFieldState (出向/入向同一收集体, 按触发侧决定动作)
-        val state = rememberSyncedTextFieldState(value, onValueChange, adapter)
-        // 呈现变换实例稳定 (remember): BasicTextField 内部按 (state, codepointTransformation,
-        // outputTransformation) remember TransformedTextFieldState, 实例一变就重建 TextLayoutState
-        // 缓存 → 全文重变换+重布局。内联新建实例会让每次重组都全量重算 (无变换字段也中招);
-        // VisualTransformation.None (单例) 时传 null, 字段走无变换路径。
-        val outputTransformation = remember(visualTransformation) {
-            if (visualTransformation === VisualTransformation.None) {
-                null
-            } else {
-                visualTransformation.asOutputTransformation()
-            }
-        }
         BasicTextField(
             state = state,
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .focusRequester(focusRequester)
                 .singleLineVerticalKeyGuard(singleLine)
                 .indicatorLine(enabled, isError, interactionSource, colors)
                 // 最小高度内容推导 (对齐 CodeTextField): 单行字段贴合内容, 消除 56dp 死区
@@ -247,6 +300,7 @@ private fun <T : Any> AppTextFieldCore(
             enabled = enabled,
             readOnly = readOnly,
             textStyle = effectiveTextStyle.copy(color = textColor),
+            inputTransformation = inputTransformation,
             keyboardOptions = keyboardOptions,
             onKeyboardAction = keyboardActions.toKeyboardActionHandler(keyboardOptions.imeAction),
             lineLimits = if (singleLine) {
@@ -254,15 +308,14 @@ private fun <T : Any> AppTextFieldCore(
             } else {
                 TextFieldLineLimits.MultiLine(minLines, maxLines)
             },
-            outputTransformation = outputTransformation,
+            outputTransformation = visualTransformation,
             interactionSource = interactionSource,
             cursorBrush = SolidColor(colors.cursorColor(isError).value),
             decorator = TextFieldDecorator { innerTextField ->
                 AppDecorationBox(
-                    text = adapter.text(value),
+                    text = decorationText,
                     innerTextField = innerTextField,
                     enabled = enabled,
-                    visualTransformation = visualTransformation,
                     interactionSource = interactionSource,
                     isError = isError,
                     label = label,
@@ -361,7 +414,6 @@ internal fun AppDecorationBox(
     text: String,
     innerTextField: @Composable () -> Unit,
     enabled: Boolean,
-    visualTransformation: VisualTransformation,
     interactionSource: InteractionSource,
     isError: Boolean,
     label: String?,
@@ -386,7 +438,7 @@ internal fun AppDecorationBox(
         )
     },
 ) {
-    TextFieldDefaults.TextFieldDecorationBox(
+    @Suppress("DEPRECATION") TextFieldDefaults.TextFieldDecorationBox(
         value = text,
         innerTextField = innerTextField,
         enabled = enabled,
@@ -396,7 +448,7 @@ internal fun AppDecorationBox(
         // 落点相差 6dp。固定顶距分支让所有字段的静止 label 恒在 16dp (距指示线 10dp)、正文底恒
         // 在字段底留白处 (距指示线 4dp), 与原版下划线形态及项目 CodeTextField 几何一致。
         singleLine = false,
-        visualTransformation = visualTransformation,
+        visualTransformation = VisualTransformation.None,
         interactionSource = interactionSource,
         isError = isError,
         label = label?.let { { Text(it) } },
@@ -488,40 +540,32 @@ internal fun KeyboardActions.toKeyboardActionHandler(imeAction: ImeAction): Keyb
     }
 }
 
-/**
- * 旧 [VisualTransformation] → 新版 [OutputTransformation] 适配。
- *
- * 项目内使用场景均为等长变换 (PasswordVisualTransformation 掩码 1:1), 直接整体替换缓冲区文本,
- * 选区/光标位置不变, 无需偏移映射。非等长变换 (增删字符) 不适用, 需另行实现 offsetMapping。
- */
-internal fun VisualTransformation.asOutputTransformation(): OutputTransformation {
-    val visualTransformation = this
-    return OutputTransformation {
-        val original = asCharSequence().toString()
-        val transformedText = visualTransformation.filter(AnnotatedString(original)).text
-        if (transformedText.text != original) {
-            replace(0, length, transformedText)
+internal val PasswordOutputTransformation = OutputTransformation {
+    val original = asCharSequence().toString()
+    for (index in original.indices.reversed()) {
+        if (original[index] != '\u2022') {
+            replace(index, index + 1, "\u2022")
         }
     }
 }
 
 /**
- * 旧 [VisualTransformation] (纯样式着色, 文本不变) → 新版 [OutputTransformation] 适配。
+ * 旧视觉变换 (纯样式着色, 文本不变) → 新版 [OutputTransformation] 适配。
  *
  * 缓冲区是字符存储, replace 注入 AnnotatedString 会丢弃 span 样式; 正确做法是把
  * 变换产出的 SpanStyle 区间逐段 [TextFieldBuffer.addStyle] 到呈现缓冲区
  * (布局层合并 outputAnnotations 渲染)。语法高亮/查找高亮等"只上色不改字"场景用这个;
- * 文本本身变化的变换 (密码掩码) 用 [asOutputTransformation]。
+ * 文本本身变化的密码掩码由 [PasswordOutputTransformation] 处理。
  *
  * 变换本体在转换时现读 ([transformation] 通常是 rememberUpdatedState 的读取器):
  * 着色结果变化只让字段内部的呈现文本失效重算, OutputTransformation 实例保持不变 ——
  * 换实例会让 BasicTextField 重建 TransformedTextFieldState/TextLayoutState, 布局缓存清零。
  */
 internal fun asHighlightOutputTransformation(
-    transformation: () -> VisualTransformation,
+    transformation: () -> (AnnotatedString) -> AnnotatedString,
 ): OutputTransformation =
     OutputTransformation {
-        val annotated = transformation().filter(AnnotatedString(asCharSequence().toString())).text
+        val annotated = transformation()(AnnotatedString(asCharSequence().toString()))
         annotated.spanStyles.forEach { span ->
             addStyle(span.item, span.start.coerceIn(0, length), span.end.coerceIn(0, length))
         }

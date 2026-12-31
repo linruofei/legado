@@ -21,6 +21,21 @@ class OhosBookImageLoader : BookImageLoader {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /**
+     * 本端封面复用落在现解码主表: 真封面经 [ImageBitmapLoader.loadCoverBitmap] 已写入该表,
+     * 登记/查询都按同一 owner 锁与同一批条目进行, 不另存规范副本、不改解码粒度。
+     */
+
+    override fun peekRegisteredCoverByUrl(url: String): ImageBitmap? =
+        currentCoverReuseStore()?.let { CoverReuseEntry.peekByUrl(it, url) }
+
+    override fun peekRegisteredCover(url: String, origin: String?, persistent: Boolean?): ImageBitmap? =
+        currentCoverReuseStore()?.let { CoverReuseEntry.peekQualified(it, url, origin, persistent) }
+
+    override fun clearRegisteredCovers() {
+        currentCoverReuseStore()?.clearCoverEntries()
+    }
+
     override fun loadImage(
         url: String,
         sourceOrigin: String?,
@@ -58,6 +73,16 @@ class OhosBookImageLoader : BookImageLoader {
         heightPx: Int,
     ): ImageBitmap? = loadInternal(url, sourceOrigin, widthPx, heightPx, persistent = true)
 
+    override suspend fun loadCoverForReuseOrNull(
+        url: String,
+        sourceOrigin: String?,
+        widthPx: Int,
+        heightPx: Int,
+        persistent: Boolean,
+    ): ImageBitmap? = loadInternal(url, sourceOrigin, widthPx, heightPx, persistent)?.also {
+        DecodedBitmapCache.recordCover(url, sourceOrigin, persistent, it)
+    }
+
     private suspend fun loadInternal(
         url: String,
         sourceOrigin: String?,
@@ -65,10 +90,10 @@ class OhosBookImageLoader : BookImageLoader {
         heightPx: Int,
         persistent: Boolean,
     ): ImageBitmap? {
-        // 书源防盗链/解密上下文: 走 SourceHelp.getSource (享会话缓存与单飞去重); book 规则上下文可空
+        // 书源防盗链/解密上下文: 按源址查询书源; book 规则上下文可空
         // (ImageUtils.decode 的 book 参数默认 null, 解密脚本仅依赖 src/result 时不受影响)
         val bookSource = sourceOrigin?.takeIf { it.isNotBlank() }?.let {
-            runCatching { SourceHelp.getSource(it) as? BookSource }.getOrNull()
+            SourceHelp.getSource(it) as? BookSource
         }
         return ImageBitmapLoader().loadCoverBitmap(
             url = url,

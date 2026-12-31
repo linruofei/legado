@@ -1,6 +1,8 @@
 package io.legado.app.model.chapter
 
 import io.legado.app.data.entities.BookChapter
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
@@ -38,8 +40,6 @@ private const val PRE_DOWNLOAD_DELAY_MS = 1000L
  *
  * @param scope 触发用作用域 (读配置 / 调 upToc)
  * @param downloadScope 下载任务作用域 (独立于 UI, 取消粒度按整批)
- * @param guard 装载守卫; 传 null 表示下载底层自带并发去重 (文字走 CacheBookShared 的
- *   onDownloadSet, 不占本守卫的标记 —— 其完成回调不经宿主, 占了无处释放会永久堵住该章)
  * @param preDownloadNum 预下载章数配置读取 (`AppConfig.preDownloadNum`)
  * @param chapterSize 目录长度
  * @param durChapterIndex 当前章序号
@@ -48,12 +48,11 @@ private const val PRE_DOWNLOAD_DELAY_MS = 1000L
  * @param resolveChapter index → 章节实体 (内存优先库兜底, 见 [resolveChapter])
  * @param hasContent 本地缓存是否已有该章正文
  * @param syncFailCount 从下载底层回填失败次数 (文字: CacheBookShared.errorDownloadMap)
- * @param download 实际下载 (带 [semaphore] 限流)
+ * @param download 实际下载 (带 [semaphore] 限流); 章节占用由调用方自己抢/还, 本类只负责调度
  */
 class ChapterPreDownloader(
     private val scope: CoroutineScope,
     private val downloadScope: CoroutineScope,
-    private val guard: ChapterLoadingGuard?,
     private val preDownloadNum: () -> Int,
     private val chapterSize: () -> Int,
     private val durChapterIndex: () -> Int,
@@ -64,6 +63,7 @@ class ChapterPreDownloader(
     private val syncFailCount: ((chapter: BookChapter) -> Int?)? = null,
     private val download: suspend (chapter: BookChapter, semaphore: Semaphore) -> Unit,
 ) {
+    private val stateLock = SynchronizedObject()
     private val semaphore = Semaphore(PRE_DOWNLOAD_CONCURRENCY)
     private var task: Job? = null
     private var lastWindow: Triple<Int, Int, Int>? = null
@@ -78,19 +78,25 @@ class ChapterPreDownloader(
     /** 切书时清空记账。 */
     fun reset() {
         cancel()
-        downloadedChapters.clear()
-        failChapters.clear()
+        synchronized(stateLock) {
+            downloadedChapters.clear()
+            failChapters.clear()
+        }
     }
 
     /** 记一次成功 (下载回调用)。 */
     fun markDownloaded(index: Int) {
-        downloadedChapters.add(index)
-        failChapters.remove(index)
+        synchronized(stateLock) {
+            downloadedChapters.add(index)
+            failChapters.remove(index)
+        }
     }
 
     /** 记一次失败 (下载回调用)。 */
     fun markFailed(index: Int) {
-        failChapters[index] = (failChapters[index] ?: 0) + 1
+        synchronized(stateLock) {
+            failChapters[index] = (failChapters[index] ?: 0) + 1
+        }
     }
 
     /**
@@ -147,9 +153,10 @@ class ChapterPreDownloader(
         downloadScope.coroutineContext.cancelChildren()
     }
 
-    private fun skip(index: Int): Boolean =
+    private fun skip(index: Int): Boolean = synchronized(stateLock) {
         downloadedChapters.contains(index) ||
             (failChapters[index] ?: 0) >= PRE_DOWNLOAD_MAX_FAIL
+    }
 
     /**
      * 预下载单章 (原版 `downloadIndex`)。
@@ -168,14 +175,14 @@ class ChapterPreDownloader(
             return
         }
         if (hasContent(chapter)) {
-            downloadedChapters.add(chapter.index)
+            synchronized(stateLock) { downloadedChapters.add(chapter.index) }
             return
         }
-        syncFailCount?.invoke(chapter)?.let { failChapters[index] = it }
-        if ((failChapters[index] ?: 0) >= PRE_DOWNLOAD_MAX_FAIL) return
-        delay(PRE_DOWNLOAD_DELAY_MS)
-        if (guard == null || guard.tryAdd(index)) {
-            download(chapter, semaphore)
+        syncFailCount?.invoke(chapter)?.let { count ->
+            synchronized(stateLock) { failChapters[index] = count }
         }
+        if (synchronized(stateLock) { (failChapters[index] ?: 0) >= PRE_DOWNLOAD_MAX_FAIL }) return
+        delay(PRE_DOWNLOAD_DELAY_MS)
+        download(chapter, semaphore)
     }
 }

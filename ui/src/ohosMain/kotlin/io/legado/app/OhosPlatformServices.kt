@@ -47,10 +47,12 @@ import io.legado.app.ui.root.SystemBarsPolicy
 import io.legado.app.ui.root.imageExtension
 import io.legado.app.ui.root.WindowController
 import io.legado.app.ui.root.SavedRef
+import io.legado.app.ui.audio.AudioDirect
 import io.legado.app.ui.video.VideoDirect
 import io.legado.app.utils.File
 import io.legado.app.utils.KS_JSON
 import io.legado.app.utils.ColorUtils
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.systemCurrentTimeMillis
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -340,14 +342,23 @@ object OhosLaunchRequests {
             //    (:627/646/665/…), 那是 user_grant 受限权限 —— 为一个标题让阅读器弹一次
             //    “允许读取相册视频”并背上上架审核代价, 不对等, 故不走这条路。
             // 不要再“顺手补上真实文件名”: 要么加权限(行为变更, 需拍板), 要么维持现状。
-            VideoDirect.targetFor(address, mimeIsVideo = true)?.let { direct ->
+            VideoDirect.targetFor(address, mimeIsVideo = true, mime = hint.first)?.let { direct ->
                 return LaunchRequest.OpenRoute(AppRoute.VideoPlay(direct))
+            }
+        }
+        // 外部明确告知 MIME 是音频: 直投音频页。地址可能是 `file://docs/...` 文档授权体或
+        // `file://media/Audio/<fileId>` 媒体库 URI (末段不是 x.mp3, 只能靠 MIME 认); 能否打开
+        // 取决于随 want 持有的临时授权 (@ohos.app.ability.Want.d.ts: ability.params.stream)。
+        if (hint != null && AudioDirect.isAudioMime(hint.first)) {
+            AudioDirect.targetFor(address, mimeIsAudio = true)?.let { direct ->
+                return LaunchRequest.OpenRoute(direct)
             }
         }
         val scheme = address.substringBefore("://", missingDelimiterValue = "").lowercase()
         return when (scheme) {
-            // 鸿蒙文件关联给出的是 file://docs/... 授权体 URI, 与 Android content/file 同语义
-            // (没扩展名又没 MIME 提示的视频只能走这条链, 由 shared 侧嗅探后报"不支持的文件")
+            // 鸿蒙文件关联与分享面板给出的文件地址 (file://docs/... 文档授权体 URI 等),
+            // 与 Android content/file 同语义
+            // (没扩展名又没 MIME 提示的视频走这条链后由共享分发按扩展名/内容判定)
             "file", "content", "app", "datashare" -> LaunchRequest.ImportFile(address)
             "" -> null
             else -> LaunchRequest.DeepLink(address)
@@ -595,7 +606,7 @@ private object OhosFilePickerService : FilePickerService {
     override fun discardPickedFile(path: String) {
         val requestDir = File(path).parentFile ?: return
         if (requestDir.parentFile?.absolutePath == File(pickedFileRoot()).absolutePath) {
-            runCatching { requestDir.deleteRecursively() }
+            ignoreError { requestDir.deleteRecursively() }
         }
     }
 
@@ -634,16 +645,16 @@ private object OhosFilePickerService : FilePickerService {
             )
             // 复制已终结: 此时才允许按取消/失败清理本请求独占目录
             if (!currentCoroutineContext().isActive) {
-                runCatching { dir.deleteRecursively() }
+                ignoreError { dir.deleteRecursively() }
                 currentCoroutineContext().ensureActive()
             }
             if (!copied) {
-                runCatching { dir.deleteRecursively() }
+                ignoreError { dir.deleteRecursively() }
                 return null
             }
             target.path
         } catch (e: CancellationException) {
-            runCatching { dir.deleteRecursively() }
+            ignoreError { dir.deleteRecursively() }
             throw e
         } catch (e: OhosFilePickerException) {
             if (e.channelClosed) {
@@ -652,13 +663,13 @@ private object OhosFilePickerService : FilePickerService {
                 releasePickedDir(dir.path, target.path)
                 throw e
             }
-            runCatching { dir.deleteRecursively() }
+            ignoreError { dir.deleteRecursively() }
             val message = "无法保存 $name 的导入副本: ${e.message}"
             AppLog.put(message, e)
             Toasters.get().toast(message)
             null
         } catch (e: Exception) {
-            runCatching { dir.deleteRecursively() }
+            ignoreError { dir.deleteRecursively() }
             val message = "无法保存 $name 的导入副本: ${e.message}"
             AppLog.put(message, e)
             Toasters.get().toast(message)

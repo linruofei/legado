@@ -18,10 +18,18 @@ val enableOhosTarget = providers.gradleProperty("enableOhosTarget").orNull?.toBo
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        // JitPack 的同坐标 XMLUtil 发布缺少 iOS 变体；该组只使用 Maven Central 的完整发布。
+        // XMLUtil 与 URI 库使用 Maven Central 发布的完整多平台构件。
         exclusiveContent {
             forRepository { mavenCentral() }
-            filter { includeGroup("io.github.pdvrieze.xmlutil") }
+            filter {
+                includeGroup("io.github.pdvrieze.xmlutil")
+                includeGroup("io.github.kotlingeekdev")
+                includeGroup("com.fleeksoft.io")
+            }
+        }
+        exclusiveContent {
+            forRepository { maven("https://repo.clojars.org") }
+            filter { includeModule("org.replikativ", "zstd-java") }
         }
         maven { url = uri("https://jitpack.io") }
         google()
@@ -66,6 +74,7 @@ include(":modules:quickjs")
 include(":modules:quickjs-test")
 include(":modules:quickjs-android-native")
 include(":modules:quickjs-processor")
+include(":modules:zstd-java")
 // 内嵌第三方库 (vendored) 的独立承载模块, 不混进本项目源码树
 include(":modules:rjpath")
 include(":modules:treeview")
@@ -75,14 +84,13 @@ include(":data")
 include(":core")
 include(":ui")
 include(":desktop")
-// 桌面端无 UI 核心库 (从 :desktop 机械抽取, 供 :desktop 与 :headless 共用)
-include(":desktop-core")
-// 桌面端无头模式入口 (后台进程, 只依赖 :desktop-core, 无窗口/AV/UI 初始化)
-include(":headless")
+include(":compat:desktop-node")
+project(":compat:desktop-node").projectDir = file("compat/desktop/node")
 if (enableOhosTarget) {
     include(":modules:ksoup-ohos")
     include(":modules:epub4kmp-ohos")
     include(":modules:reorderable-ohos")
+    include(":modules:uri-reference-ohos")
 }
 
 // native 端字符集编解码承载模块: iOS/鸿蒙任一目标启用即参与构建 (foundation 仅 nativeMain 依赖)

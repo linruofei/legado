@@ -19,15 +19,17 @@ import io.legado.app.help.file.registerOhosAppFilesDir
 import io.legado.app.help.log.registerNativeAppLogHost
 import io.legado.app.help.regex.registerNativeRegexErrorHandler
 import io.legado.app.help.file.registerNativeFileDownloader
-import io.legado.app.help.image.NativeBitmapProvider
 import io.legado.app.help.image.OhosImageOps
+import io.legado.app.help.image.SharedBitmapProvider
 import io.legado.app.help.image.registerOhosBookImageLoader
 import io.legado.app.help.http.registerDefaultOhosCookieStoreProvider
+import io.legado.app.help.http.registerOhosNativeChallengeSolver
 import io.legado.app.help.http.registerOhosBackstageWebView
 import io.legado.app.help.http.registerNativeHttpProvider
 import io.legado.app.help.http.registerSharedCookieJarBridge
 import io.legado.app.help.image.registerReaderImageResolver
 import io.legado.app.help.media.registerOhosMediaNotificationController
+import io.legado.app.ui.book.audio.OhosAudioLyricOverlayHost
 import io.legado.app.help.notification.registerOhosNotificationProgress
 import io.legado.app.help.registerNativeDirectLinkUploadProviders
 import io.legado.app.help.registerNativeExploreKindsCacheProvider
@@ -38,18 +40,22 @@ import io.legado.app.help.service.registerNativeUpdateBookCallback
 import io.legado.app.help.service.registerOhosCacheBookServiceNotifications
 import io.legado.app.help.service.registerOhosServiceLauncher
 import io.legado.app.help.service.registerOhosWebServiceNotifications
-import io.legado.app.help.source.registerNativeSourceHelpAccessor
 import io.legado.app.help.source.registerNativeSourceProviders
 import io.legado.app.help.source.registerNativeVerificationUiProvider
 import io.legado.app.help.toast.registerOhosToaster
 import io.legado.app.help.tts.OhosHttpTtsPlayer
 import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.help.tts.registerOhosSystemTtsEngine
+import io.legado.app.help.update.UpdatePlatform
+import io.legado.app.help.update.registerNativeAppUpdate
+import io.legado.app.ui.OhosPlatformCapabilities
 import io.legado.app.ui.association.registerUiRuleSubAutoUpdateHook
 import io.legado.app.ui.compose.platform.registerComposeStringProviders
 import io.legado.app.help.ui.registerOhosOpenUrlProvider
 import io.legado.app.help.ui.registerNativeUserAgentProvider
 import io.legado.app.model.fileBook.BitmapProviders
+import io.legado.app.model.fileBook.OhosPdfRenderPort
+import io.legado.app.model.fileBook.PdfRenderProviders
 import io.legado.app.model.fileBook.registerOhosFileBookAccessor
 import io.legado.app.model.registerNativeCacheBookCallback
 import io.legado.app.model.registerOhosAudioPlayCommanders
@@ -96,7 +102,6 @@ private var providersRegistered = false
  *    (OhosDatabaseDriver 默认 dbPath 从 AppFilesDirs.filesDir 派生)
  * 4. [registerNativeBookStorage] + [registerNativeBookHelpAccessor] 在文件目录之后
  *    (OhosBookStorage rootPath 从 AppFilesDirs.filesDir 派生)
- * 5. [registerNativeSourceHelpAccessor] 在 AppDb 之后 (SourceHelp.deleteBookSource* 依赖 AppDb)
  * 5.5 [registerNativeSourceCacheProvider] 在 AppFilesDirs 之后、JS 引擎之前 (持久化目录从
  *    AppFilesDirs.filesDir 派生; JS eval 时 bindings["cache"] = SourceCacheProviders.impl?.asBinding(),
  *    未注册时 bindings["cache"] 为 null, JS 调用 cache.get/put 会失败被 runCatching 吞掉,
@@ -104,8 +109,8 @@ private var providersRegistered = false
  * 6. [registerNativeJsEngines] (JS 引擎 + OhosImageOps 真实像素操作) 在任何 JS eval / JsBindings 构造之前
  *    (JsBindings 构造时访问 JsBindingInjector.image, 未注册会 checkNotNull 失败;
  *     JsEngines.get() 未注册 provider 会抛 IllegalStateException)
- * 6.5 [BitmapProviders.register]([NativeBitmapProvider]) 在任何 CbzFile/EpubFile 封面提取调用之前
- *    (委托 OhosImageOps; 未注册时 BitmapProviders.get() 抛 IllegalStateException)
+ * 6.5 [BitmapProviders.register]([SharedBitmapProvider]) 在任何 CbzFile/EpubFile 封面提取调用之前
+ *    (四端共用实现; 未注册时 BitmapProviders.get() 抛 IllegalStateException)
  * 7. [registerOhosSystemTtsEngine] 在 JsEngines 之后
  *    (与 desktop Main.kt 中 TtsEngineProvider.register 位置一致)
  * 8. 其余 provider ([registerNativeFileDownloader] / [registerOhosNotificationProgress] /
@@ -236,10 +241,6 @@ fun registerOhosProviders() {
     // 与 desktop registerDesktopWebBookProviders / iOS registerNativeContentProcessorAccessor 顺序对齐
     registerNativeContentProcessorAccessor()
 
-    // 5. SourceHelp provider (依赖 AppDb, 顺序紧跟 AppDbAccessor 便于维护)
-    // 与 desktop Main.kt 中 `SourceHelpAccessors.register(DesktopSourceHelpAccessor())` 顺序对齐
-    registerNativeSourceHelpAccessor()
-
     // 5.5 缓存 provider (SourceCacheProvider, 依赖 AppFilesDirs, 必须在 JS 引擎之前)
     // 替代 app 端 CacheManager 的 cacheDao + LruCache 双层缓存 (鸿蒙端用 kotlin.io.File 文件持久化 +
     // in-memory HashMap 内存层); 让 BaseSource.getLoginHeader/setVariable 等持久层调用可用,
@@ -268,17 +269,27 @@ fun registerOhosProviders() {
     // 须在任何 webView 规则解析之前)
     registerOhosBackstageWebView()
 
-    // 6.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 委托 OhosImageOps 的 PixelMap 解码/编码)
+    // 6.3.5 CF 挑战求解通道 (复用 webView 桥, action="solveChallenge"; 与后台 WebView 同一
+    // 隐藏 Web 组件队列互斥串行; 桥未就绪时 isAvailable false, 挑战响应交回调用方)
+    registerOhosNativeChallengeSolver()
+
+    // 6.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 四端共用 SharedBitmapProvider)
     // 必须在任何封面提取调用之前 (BitmapProviders 未注册时 get() 抛 IllegalStateException)
-    BitmapProviders.register(NativeBitmapProvider(OhosImageOps))
+    BitmapProviders.register(SharedBitmapProvider)
 
     // 6.5b 封面图片加载器 (OhosBookImageLoader: 复用 ImageBitmapLoader 图像管线;
     // 须在 AppDbProviders/OkHttpClientProviders 注册之后, 任何封面加载之前;
     // 音频页封面/模糊背景/书架封面此前因未注册恒占位)
     registerOhosBookImageLoader()
 
-    // 6.6 本地书 accessor + cbz 容器工厂 (FileBookProviders: epub 走 nativeMain EpubFile,
-    // cbz 走 commonMain CbzFile + NativeZipFileWrapperFactory, pdf 仍明确抛异常)
+    // 6.55 PDF 渲染后端 (官方 PDFKit 经 PdfBridgeHandler 桥接, shared PdfFileShared 编排骨架调用)
+    // 须在任何 FileBook 调用之前 (PdfRenderProviders.get() 未注册时 PDF 书 getHandler 抛
+    // IllegalStateException); 渲染口径与 app PdfRenderer / 桌面 PDFBox 两端一致 (屏宽/白底/JPEG 90)
+    PdfRenderProviders.register(OhosPdfRenderPort)
+
+    // 6.6 本地书 accessor + 容器工厂 (FileBookProviders: epub 走 commonMain EpubFile,
+    // cbz 走 commonMain CbzFile + NativeZipFileWrapperFactory, pdf 走 commonMain PdfFileShared +
+    // 本端 PDFKit 渲染端口)
     // 须在 BookStorage/LocalBookLocator/BitmapProviders 之后, 任何 FileBook 调用之前;
     // 鸿蒙注册目录授权装饰器 (外部授权目录的读取/属性/删原文件先激活再委托 native 实现)
     registerOhosFileBookAccessor()
@@ -342,6 +353,8 @@ fun registerOhosProviders() {
     registerOhosAudioPlayCommanders()
     // 系统媒体控制 (AVSession / 播控中心 / 锁屏控制卡片)
     registerOhosMediaNotificationController()
+    // 歌词组件能力查询与系统桌面歌词下发; 不支持时入口由 capability 隐藏
+    OhosAudioLyricOverlayHost.attach()
     // 换源平台 provider (commonMain ChangeBookSourceViewModelShared 调用, 须在 WebBookProviders 之后)
     registerNativeChangeBookSourcePlatform()
     // 书架管理平台 provider (commonMain BookshelfManageViewModelShared 调用, 须在 WebBookProviders 之后)
@@ -370,4 +383,7 @@ fun registerOhosProviders() {
     // 经 NativeReadBookStateProvider 桥接阅读页挂接的 ReadBookShared)
     registerNativeBookControllerProviders()
     registerNativeWebServerPlatform()
+
+    // 更新检测环境 (GitHub Release, 只检测不下载)
+    registerNativeAppUpdate(UpdatePlatform.OHOS) { OhosPlatformCapabilities.getAppVersionName() }
 }

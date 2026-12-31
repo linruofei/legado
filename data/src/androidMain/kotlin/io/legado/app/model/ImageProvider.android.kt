@@ -17,7 +17,6 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.book.BookHelpProviders
 import io.legado.app.help.book.isEpub
-import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.copyToFileAtomically
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.i18n.AppStringKey
@@ -25,47 +24,29 @@ import io.legado.app.help.i18n.appString
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.fileBook.FileBook
 import io.legado.app.utils.File
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.FileInputStream
 import kotlin.math.max
-import kotlin.math.min
 
 // 平台类型别名 (与 commonMain expect 对齐)
 actual typealias ImageProviderBitmap = Bitmap
 actual typealias ImageProviderSize = Size
 
-/**
- * 缓存bitmap LruCache实现 (原版 BitmapLruCache, 继承 androidx.collection.LruCache)。
- * 1:1 复刻 app 端原版: sizeOf 按字节估算, entryRemoved 累计手动 remove 次数。
- */
+/** 缓存 bitmap 的 LruCache (继承 androidx.collection.LruCache), sizeOf 按字节计, 上限固定。 */
 actual class ImageProviderLruCache actual constructor() :
     LruCache<String, Bitmap>(ImageProvider.cacheSize) {
 
-    private var removeCount = 0
-
+    /**
+     * 当前条目数。
+     *
+     * 不能用 LruCache 的累计统计推算 (putCount + createCount - evictionCount - removeCount):
+     * 同一 key 覆盖写入会同时增加 putCount 与 remove 类计数, 与"条目数"无关。
+     */
     val count: Int
-        get() = putCount() + createCount() - evictionCount() - removeCount
+        get() = snapshot().size
 
     override fun sizeOf(key: String, value: Bitmap): Int {
         return value.byteCount
-    }
-
-    override fun entryRemoved(
-        evicted: Boolean,
-        key: String,
-        oldValue: Bitmap,
-        newValue: Bitmap?
-    ) {
-        if (!evicted) {
-            synchronized(this) {
-                removeCount++
-            }
-        }
-        // 记录渲染导致recycle后不能再绘制,交给gc回收,错误图片不能释放
-        /* if (oldValue != errorBitmap) {
-            oldValue.recycle()
-        } */
     }
 
 }
@@ -79,7 +60,6 @@ actual class ImageProviderLruCache actual constructor() :
  * 依赖替换:
  * - `appCtx` → [sharedAppContext] (shared androidMain 不依赖 splitties)
  * - `R.drawable.image_loading_error` → 经 ImageErrorBytesProviders 注入 (资源单点在 :ui)
- * - `AppConfig.bitmapCacheSize` → [AppConfigProviders.get] + `setBitmapCacheSize`
  * - `BookHelp.getImage/isImageExist/saveImage` → [BookHelpProviders.get]
  * - `FileUtils.createFileIfNotExist` + `FileOutputStream` 直写 → [copyToFileAtomically] (同目录临时件 + 改名就位)
  * - `appCtx.toastOnUi` → [Toasters.get].toast
@@ -98,25 +78,20 @@ actual object ImageProvider {
             ?: error("decode image_loading_error failed")
     }
 
-    /**
-     * 缓存bitmap LruCache实现
-     * filePath bitmap
-     */
+    /** 1MiB 字节数。 */
     private const val M = 1024 * 1024
 
-    actual val cacheSize: Int
-        get() {
-            val config = AppConfigProviders.get()
-            if (config.bitmapCacheSize !in 1..1024) {
-                config.setBitmapCacheSize(50)
-            }
-            return config.bitmapCacheSize * M
-        }
+    /** 正文图片位图缓存上限, 固定 50MiB。 */
+    actual val cacheSize: Int = 50 * M
 
     actual val bitmapLruCache: ImageProviderLruCache = ImageProviderLruCache()
 
     actual fun put(key: String, bitmap: Bitmap) {
-        ensureLruCacheSize(bitmap)
+        // 单张超上限不写入也不留旧值, 当前显示方仍持有该位图
+        if (bitmap.byteCount > bitmapLruCache.maxSize()) {
+            bitmapLruCache.remove(key)
+            return
+        }
         bitmapLruCache.put(key, bitmap)
     }
 
@@ -135,22 +110,6 @@ actual object ImageProvider {
             return null
         }
         return bitmap
-    }
-
-    private fun ensureLruCacheSize(bitmap: Bitmap) {
-        val lruMaxSize = bitmapLruCache.maxSize()
-        val lruSize = bitmapLruCache.size()
-        val byteCount = bitmap.byteCount
-        val size = if (byteCount > lruMaxSize) {
-            min(256 * M, (byteCount * 1.3).toInt())
-        } else if (lruSize + byteCount > lruMaxSize && bitmapLruCache.count < 5) {
-            min(256 * M, (lruSize + byteCount * 1.3).toInt())
-        } else {
-            lruMaxSize
-        }
-        if (size > lruMaxSize) {
-            bitmapLruCache.resize(size)
-        }
     }
 
     /**

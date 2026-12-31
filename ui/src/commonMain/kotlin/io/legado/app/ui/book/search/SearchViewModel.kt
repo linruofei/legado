@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.search
 
+import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.BaseBook
@@ -13,16 +14,27 @@ import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.toast.Toasters
 import io.legado.app.ui.compose.platform.syncGetString
+import io.legado.app.model.analyzeRule.AnalyzeRuleCore
 import io.legado.app.model.webBook.ExploreOption
+import io.legado.app.model.webBook.ExploreOptionSelection
+import io.legado.app.model.webBook.ExploreOptionUiState
 import io.legado.app.model.webBook.PluginFilterSession
 import io.legado.app.model.webBook.SearchModel
+import io.legado.app.model.webBook.SearchRequest
 import io.legado.app.model.webBook.SourceSearchGroup
+import io.legado.app.model.webBook.mergeExploreOptionDefinitions
 import io.legado.app.model.webBook.pluginFilterSessionOf
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.concurrent.newConcurrentMap
 import io.legado.app.utils.concurrent.newConcurrentSet
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.throttleLatest
+import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -32,6 +44,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
@@ -44,7 +57,46 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/** 搜索标签: 显示名 + 传给搜索 URL 的值 (值原样保留, 含 null)。 */
+data class SearchTagItem(val display: String, val value: String?)
+
+/** 标签建议输入: 文本、范围快照字符串、帮助区可见性。 */
+private data class TagQuery(val text: String, val scope: String, val helpVisible: Boolean)
+
+/**
+ * 执行书源 searchTags: 入参 key, 只接受对象返回值 (转为显示名→值)。
+ * 搜索框与书源调试共用同一语义, 不缓存、不截断。
+ */
+internal suspend fun evalSearchTags(
+    source: BookSource,
+    script: String,
+    key: String,
+): List<SearchTagItem> {
+    val rule = AnalyzeRuleCore(source = source).apply {
+        variables = mapOf<AppConst.JsVarName, Any>(AppConst.JsVarName.KEY to key)
+    }
+    val raw = try {
+        rule.evalJS(script)
+    } finally {
+        rule.close()
+    }
+    val map = raw as? Map<*, *>
+        ?: error("searchTags 必须返回 JS 对象/Map")
+    return map.entries.asSequence()
+        .map { entry ->
+            SearchTagItem(
+                entry.key?.toString() ?: "",
+                entry.value?.toString(),
+            )
+        }
+        .toList()
+}
 
 /**
  * 搜索 ViewModel (KMP 版)。
@@ -89,10 +141,15 @@ class SearchViewModel {
     val searchBooks: SharedFlow<List<SearchBook>> = _searchBooks.asSharedFlow()
 
     /**
-     * 搜索结果更新源: 每源完成一次全量发射, 经 [throttleLatest] 节流后再进 [_searchBooks]。
-     * 无 replay: 重启节流收集时不会回放旧搜索的列表。
+     * 结果发布锁: 旧轮事件是否生效的检查与清空/发布在同一锁域, 不靠数字代次。
      */
-    private val searchBooksSource = MutableSharedFlow<List<SearchBook>>(
+    private val resultLock = SynchronizedObject()
+
+    /**
+     * 搜索结果更新源: 每源完成一次全量发射, 经 [throttleLatest] 节流后再进 [_searchBooks]。
+     * 事件携带轮次对象, 收集端按对象身份过滤, 无 replay。
+     */
+    private val searchBooksSource = MutableSharedFlow<Pair<SearchRequest, List<SearchBook>>>(
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
@@ -103,6 +160,13 @@ class SearchViewModel {
      */
     private val _searchGroups = signalFlow<List<SourceSearchGroup>>()
     val searchGroups: SharedFlow<List<SourceSearchGroup>> = _searchGroups.asSharedFlow()
+
+    /** 当前轮次下执行状态变更; 检查与发布在同一锁域。 */
+    private fun withCurrentRound(request: SearchRequest, block: () -> Unit) {
+        synchronized(resultLock) {
+            if (currentRound.value === request) block()
+        }
+    }
 
     private val _hasMore = MutableStateFlow(true)
     val hasMore = _hasMore.asStateFlow()
@@ -122,30 +186,90 @@ class SearchViewModel {
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
-    /** 搜索选项结构版本号, UI 监听此变化以重组选项行。 */
-    private val _searchOptionsVersion = MutableStateFlow(0)
-    val searchOptionsVersion = _searchOptionsVersion.asStateFlow()
+    /** 按源参数定义 + 原始选择: 页面会话唯一状态, UI 快照直接由它派生。 */
+    private val _sourceSearchOptions =
+        MutableStateFlow<Map<String, List<ExploreOptionUiState>>>(emptyMap())
+    val sourceSearchOptionsFlow: StateFlow<Map<String, List<ExploreOptionUiState>>> =
+        _sourceSearchOptions.asStateFlow()
 
-    /**
-     * 聚簇布局顶部选项行内容: 仅本轮只有一个搜索源时才返回该源选项 (多源不展示, 对齐原版
-     * 只解析单源选项)。选项实例与 [sourceSearchOptions] 同一仞, 点击直改实例。
-     */
-    fun getTopOptions(): List<ExploreOption> =
-        if (searchModel.isSingleSource) sourceSearchOptions.values.firstOrNull().orEmpty()
-        else emptyList()
-
-    /** 按源分类区块选项行: 取该源已声明选项 (无声明为空, UI 零行)。 */
-    fun getSourceOptions(sourceUrl: String): List<ExploreOption> =
-        sourceSearchOptions[sourceUrl] ?: emptyList()
-
-    /** 区块内选项 chip 变化: 只重搜该源 (其余源结果不动)。 */
-    fun onSourceOptionChanged(sourceUrl: String) {
-        searchModel.restartSource(sourceUrl)
+    private fun updateSourceOptions(
+        transform: (Map<String, List<ExploreOptionUiState>>) -> Map<String, List<ExploreOptionUiState>>,
+    ): Boolean {
+        while (true) {
+            val old = _sourceSearchOptions.value
+            val new = transform(old)
+            if (new == old) return false
+            if (_sourceSearchOptions.compareAndSet(old, new)) return true
+        }
     }
 
-    /** 重搜指定源 (筛选改动后调用, 其余源结果不动)。 */
+    /** 单选换值; 返回是否实际变化, 调用方据此只重搜变化的源。 */
+    fun selectSourceOption(sourceUrl: String, name: String, value: String): Boolean {
+        return searchModel.commitSourceSelection(sourceUrl) {
+            updateSourceOption(sourceUrl, name) { option ->
+                if (option.multiSelect || option.items.none { it.second == value }) null
+                else if (option.selectedValue == value) null
+                else option.copy(selectedValue = value)
+            }
+        }
+    }
+
+    /** 多选整份换值。 */
+    fun selectSourceOptions(sourceUrl: String, name: String, values: Set<String>): Boolean {
+        return searchModel.commitSourceSelection(sourceUrl) {
+            updateSourceOption(sourceUrl, name) { option ->
+                if (!option.multiSelect) return@updateSourceOption null
+                val allowed = option.items.asSequence()
+                    .map { it.second }
+                    .filter { it.isNotBlank() }
+                    .toHashSet()
+                val accepted = values.filterTo(HashSet()) { it in allowed }
+                if (accepted == option.selectedValues) null
+                else option.copy(selectedValues = accepted)
+            }
+        }
+    }
+
+    /** 重置指定源参数; 返回是否实际变化。 */
+    fun resetSourceOption(sourceUrl: String, name: String): Boolean {
+        return searchModel.commitSourceSelection(sourceUrl) {
+            updateSourceOption(sourceUrl, name) { option ->
+                val updated = if (option.multiSelect) {
+                    option.copy(selectedValues = emptySet())
+                } else {
+                    option.copy(selectedValue = option.items.firstOrNull()?.second.orEmpty())
+                }
+                if (updated == option) null else updated
+            }
+        }
+    }
+
+    private fun updateSourceOption(
+        sourceUrl: String,
+        name: String,
+        transform: (ExploreOptionUiState) -> ExploreOptionUiState?,
+    ): Boolean = updateSourceOptions { map ->
+        val options = map[sourceUrl] ?: return@updateSourceOptions map
+        val index = options.indexOfFirst { it.name == name }
+        if (index < 0) return@updateSourceOptions map
+        val updated = transform(options[index]) ?: return@updateSourceOptions map
+        map + (sourceUrl to options.toMutableList().also { it[index] = updated })
+    }
+
+    /** 重搜指定源 (筛选/参数改动后调用, 其余源结果不动)。 */
     fun restartSourceSearch(source: BookSource) {
+        // restartSource 自己会清 paused 并推进世代，不能先 resume 补发旧页。
         searchModel.restartSource(source.bookSourceUrl)
+    }
+
+    /** 筛选器编辑开始: 暂停该源分页并作废在飞请求。 */
+    fun pauseSourcePagination(sourceUrl: String) {
+        searchModel.pauseSource(sourceUrl)
+    }
+
+    /** 筛选器编辑结束且未改动: 恢复该源后续分页。 */
+    fun resumeSourcePagination(sourceUrl: String) {
+        searchModel.resumeSource(sourceUrl)
     }
 
     /** 重置指定源筛选会话为源默认并重搜该源 (入口行"重置")。 */
@@ -158,21 +282,23 @@ class SearchViewModel {
 
     /**
      * 页面会话的插件源筛选实例 (key=bookSourceUrl): 同一实例同时供筛选 UI 与取数委派使用,
-     * 随本 VM (页面) 销毁即丢, 不经任何全局缓存 (对齐 Mihon 筛选随浏览页 VM 生命周期)。
+     * 随本 VM (页面) 销毁即丢, 不经任何全局缓存。
      */
     private val pluginFilterSessions = newConcurrentMap<String, PluginFilterSession>()
 
-    /**
-     * 已探测确认不出筛选入口的插件源 (免得每次请求/重组重复新建默认实例):
-     * 源本身答出空筛选器, 或本端没有该源的插件实例。
-     */
-    private val noFilterPluginSources = newConcurrentSet<String>()
+    /** 同源会话新建互斥: 页面内多个入口同时等待时只建一份。 */
+    private val filterSessionMutexes = newConcurrentMap<String, Mutex>()
+    private val filterSessionMutexLock = SynchronizedObject()
+
+    private fun filterMutex(url: String): Mutex = synchronized(filterSessionMutexLock) {
+        filterSessionMutexes.getOrPut(url) { Mutex() }
+    }
 
     /** 筛选会话建立/替换版本 (面板据此重读实例)。 */
     private val _pluginFiltersVersion = MutableStateFlow(0)
     val pluginFiltersVersion = _pluginFiltersVersion.asStateFlow()
 
-    /** 取该源已建立的筛选会话; 未建立返回 null (UI 据此触发就地建立)。 */
+    /** 取该源已建立的筛选会话; 未建立返回 null。 */
     fun getPluginFilterSession(sourceUrl: String): PluginFilterSession? =
         pluginFilterSessions[sourceUrl]
 
@@ -183,18 +309,19 @@ class SearchViewModel {
     private val _searchSources = MutableStateFlow<List<BookSource>>(emptyList())
     val searchSources = _searchSources.asStateFlow()
 
-    /** 取/建该源筛选会话; 没有可用插件源实例或未声明筛选器的源返回 null (不出筛选入口)。 */
+    /**
+     * 取/建该源筛选会话。空筛选器也是合法会话 (取数委派要求携带实例), 由 UI 按 isEmpty
+     * 决定是否显示入口; 本端没有插件实例时返回 null, 不缓存为"没有筛选器"。
+     */
     suspend fun ensurePluginFilterSession(source: BookSource): PluginFilterSession? {
         val url = source.bookSourceUrl
-        pluginFilterSessions[url]?.let { return it }
-        if (url in noFilterPluginSources) return null
-        val session = pluginFilterSessionOf(source)?.takeIf { !it.isEmpty }
-        if (session == null) {
-            noFilterPluginSources.add(url)
-            return null
+        val mutex = filterMutex(url)
+        return mutex.withLock {
+            pluginFilterSessions[url] ?: pluginFilterSessionOf(source)?.also {
+                pluginFilterSessions[url] = it
+                _pluginFiltersVersion.update { it + 1 }
+            }
         }
-        pluginFilterSessions[url] = session
-        return session
     }
 
     /**
@@ -202,23 +329,54 @@ class SearchViewModel {
      * 入口行"重置"调用; 调用方随后重搜该源。
      */
     suspend fun resetPluginFilterSession(source: BookSource): PluginFilterSession? {
-        pluginFilterSessions.remove(source.bookSourceUrl)
-        noFilterPluginSources.remove(source.bookSourceUrl)
-        val session = ensurePluginFilterSession(source)
-        _pluginFiltersVersion.value++
-        return session
+        val url = source.bookSourceUrl
+        val mutex = filterMutex(url)
+        return mutex.withLock {
+            pluginFilterSessions.remove(url)
+            val session = pluginFilterSessionOf(source)
+            if (session != null) pluginFilterSessions[url] = session
+            _pluginFiltersVersion.update { it + 1 }
+            session
+        }
     }
 
-    /**
-     * 按源隔离的搜索 URL 声明可选项 (key=bookSourceUrl)。
-     * 同源每轮只回调一次 (串行), 异源并发但异 key, 无锁安全;
-     * 聚簇顶部行与按源分类区块行都从这里派生。
-     */
-    private val sourceSearchOptions = newConcurrentMap<String, List<ExploreOption>>()
+    /** 按源参数定义 (key=bookSourceUrl): 定义与选择变化都经单一状态 CAS 发布。 */
+    private fun mergeSourceOptions(
+        sourceUrl: String,
+        parsed: List<ExploreOption>,
+        replaceAll: Boolean,
+    ): Boolean {
+        while (true) {
+            val old = _sourceSearchOptions.value
+            val existing = old[sourceUrl].orEmpty()
+            val update = mergeExploreOptionDefinitions(existing, parsed, replaceAll)
+            val new = if (update.options == existing) old else old + (sourceUrl to update.options)
+            if (new == old) return update.selectionInvalidated
+            if (_sourceSearchOptions.compareAndSet(old, new)) return update.selectionInvalidated
+        }
+    }
 
-    /** 当前搜索关键词 (空字符串表示未开始, 触底续搜时沿用)。 */
-    var searchKey: String = ""
-        private set
+    /** 当前轮次令牌: 对象身份, 不存数字 id。 */
+    private val currentRound = atomic<SearchRequest?>(null)
+
+    /** 当前搜索关键词 (只读快照)。 */
+    val searchKey: String
+        get() = currentRound.value?.key.orEmpty()
+
+    /** 当前轮次已选标签值 (只读快照; 与 [searchKey] 同源)。 */
+    internal val searchTagValues: List<String?>
+        get() = currentRound.value?.tagValues.orEmpty()
+
+    /** 当前轮次已选标签显示名 (只读快照; 仅展示用, 与 [searchTagValues] 同序)。 */
+    internal val searchTagNames: List<String>
+        get() = currentRound.value?.tagNames.orEmpty()
+
+    /** 是否存在可搜输入 (当前轮次令牌非空)。 */
+    private fun hasSearchInput(): Boolean = currentRound.value != null
+
+    /** 当前是否有可搜条件 (关键词或已选标签); UI 的"继续搜索"入口据此显示。 */
+    val hasSearchCondition: Boolean
+        get() = hasSearchInput()
 
     /**
      * 书架书籍 key 集合, 用于判断 SearchBook 是否已在书架。
@@ -233,6 +391,16 @@ class SearchViewModel {
 
     /** 搜索框文本。 */
     val query = MutableStateFlow("")
+
+    /** 已选搜索标签 (显示名 + 值); 独立于输入框文本, 不参与文本编辑。 */
+    private val _selectedTags = MutableStateFlow<List<SearchTagItem>>(emptyList())
+    val selectedTags = _selectedTags.asStateFlow()
+
+    /** 当前输入对应的标签建议 (来自书源 searchTags JS)。 */
+    private val _tagSuggestions = MutableStateFlow<List<SearchTagItem>>(emptyList())
+    val tagSuggestions = _tagSuggestions.asStateFlow()
+
+    private val tagQuery = MutableStateFlow(TagQuery("", "", false))
 
     /** 输入帮助区可见 (true=显示历史/书架命中; false=显示结果列表)。 */
     val inputHelpVisible = MutableStateFlow(true)
@@ -260,12 +428,14 @@ class SearchViewModel {
 
     // ---- 内部 ----
 
-    private var searchID = 0L
     private var searchCommandJob: Job? = null
     private var filteredCount = 0
     private var booksFlowJob: Job? = null
     private var searchBooksThrottleJob: Job? = null
-    private val bookshelfSearchKeyFlow = MutableStateFlow("")
+    /** 书架命中过滤词: 输入框文本 + 已选标签值, 空格连接后交由 BookFilter 切词。 */
+    private val shelfFilterKey = combine(query, _selectedTags) { text, tags ->
+        (listOf(text.trim()) + tags.mapNotNull { it.value }).joinToString(" ")
+    }
 
     /** 用户手动停止搜索 (对齐原 isManualStopSearch): 停后不触底续搜, 启停按钮也隐藏。 */
     private val _manualStopped = MutableStateFlow(false)
@@ -278,72 +448,97 @@ class SearchViewModel {
 
     private val searchModel = SearchModel(scope, object : SearchModel.CallBack {
 
-        override fun getSearchScope(): SearchScope = searchScope
+        override fun isCurrentRequest(request: SearchRequest): Boolean =
+            currentRound.value === request
 
-        override fun onSearchStart() {
-            filteredCount = 0
-            _isSearching.value = true
+        override fun onSearchStart(request: SearchRequest) {
+            withCurrentRound(request) {
+                // 停止搜索后迟到的 onSearchStart 不得把状态重新置回 searching。
+                if (_isSearching.value) filteredCount = 0
+            }
         }
 
-        override fun onSearchSuccess(searchBooks: List<SearchBook>) {
-            searchBooksSource.tryEmit(searchBooks)
+        override fun onSearchSuccess(request: SearchRequest, searchBooks: List<SearchBook>) {
+            searchBooksSource.tryEmit(request to searchBooks)
         }
 
-        override fun onSearchGroupsChanged(groups: List<SourceSearchGroup>) {
-            _searchGroups.tryEmit(groups)
+        override fun onSearchGroupsChanged(request: SearchRequest, groups: List<SourceSearchGroup>) {
+            withCurrentRound(request) { _searchGroups.tryEmit(groups) }
         }
 
-        override fun onSearchFinish(isEmpty: Boolean, hasMore: Boolean) {
-            _hasMore.value = hasMore
-            _isSearching.value = false
-            _searchFinishEmpty.tryEmit(isEmpty)
-            if (filteredCount > 0) {
-                runCatching {
-                    Toasters.get().toast(
-                        syncGetString("source_filter_rule_filtered_count", filteredCount)
-                    )
+        override fun onSearchFinish(request: SearchRequest, isEmpty: Boolean, hasMore: Boolean) {
+            withCurrentRound(request) {
+                _hasMore.value = hasMore
+                _isSearching.value = false
+                _searchFinishEmpty.tryEmit(isEmpty)
+                if (filteredCount > 0) {
+                    ignoreError {
+                        Toasters.get().toast(
+                            syncGetString("source_filter_rule_filtered_count", filteredCount)
+                        )
+                    }
                 }
             }
         }
 
-        override fun onFiltered(count: Int) {
-            filteredCount += count
+        override fun onFiltered(request: SearchRequest, count: Int) {
+            withCurrentRound(request) { filteredCount += count }
         }
 
-        override fun onSearchCancel(exception: Throwable?) {
-            _isSearching.value = false
-            exception?.let {
-                runCatching { Toasters.get().toast(it.message ?: "") }
-            }
-        }
-
-        override fun onSearchOptionsResolved(sourceUrl: String, options: List<ExploreOption>) {
-            val existing = sourceSearchOptions[sourceUrl]
-            val structureUnchanged = existing != null && existing.size == options.size &&
-                existing.zip(options).all { (a, b) ->
-                    a.name == b.name && a.options == b.options
+        override fun onSearchCancel(request: SearchRequest?, exception: Throwable?) {
+            if (request == null) return
+            withCurrentRound(request) {
+                _isSearching.value = false
+                exception?.let {
+                    ignoreError { Toasters.get().toast(it.message ?: "") }
                 }
-            if (structureUnchanged) {
-                // 结构未变: 保留原实例 (用户选中态在实例上), UI 无需刷新
-                return
             }
-            val merged = options.map { newOpt ->
-                existing?.find { it.name == newOpt.name }
-                    ?.let { old -> newOpt.apply { copySelectionFrom(old) } }
-                    ?: newOpt
-            }
-            sourceSearchOptions[sourceUrl] = merged
-            _searchOptionsVersion.value++
         }
 
-        override fun getSearchOptions(sourceUrl: String): List<ExploreOption> =
-            sourceSearchOptions[sourceUrl] ?: emptyList()
+        override fun onSearchOptionsResolved(
+            request: SearchRequest,
+            sourceUrl: String,
+            options: List<ExploreOption>,
+            replaceAll: Boolean,
+        ): Boolean {
+            var changed = false
+            withCurrentRound(request) {
+                changed = mergeSourceOptions(sourceUrl, options, replaceAll)
+            }
+            return changed
+        }
+
+        override fun onSearchOptionsInvalidated(request: SearchRequest, sourceUrl: String) {
+            withCurrentRound(request) {
+                ignoreError { Toasters.get().toast("参数选择已失效，请重新选择") }
+            }
+        }
+
+        override fun onSearchOptionsRefreshed(request: SearchRequest, sourceUrl: String) {
+            withCurrentRound(request) {
+                ignoreError { Toasters.get().toast("参数选择已失效，已按默认值刷新") }
+            }
+        }
+
+        override fun onSearchSourceError(request: SearchRequest, sourceUrl: String, error: Throwable) {
+            withCurrentRound(request) {
+                ignoreError { Toasters.get().toast(error.message ?: "书源搜索出错") }
+            }
+        }
+
+        override fun onSearchHasMoreChanged(request: SearchRequest, hasMore: Boolean) {
+            withCurrentRound(request) { _hasMore.value = hasMore }
+        }
+
+        override fun getSearchOptions(sourceUrl: String): Map<String, ExploreOptionSelection> =
+            _sourceSearchOptions.value[sourceUrl].orEmpty()
+                .associate { it.name to it.selectionSnapshot() }
 
         override suspend fun getPluginFilters(source: BookSource): PluginFilterSession? =
             ensurePluginFilterSession(source)
 
-        override fun onSearchSourcesResolved(sources: List<BookSource>) {
-            _searchSources.value = sources
+        override fun onSearchSourcesResolved(request: SearchRequest, sources: List<BookSource>) {
+            withCurrentRound(request) { _searchSources.value = sources }
         }
     })
 
@@ -378,7 +573,7 @@ class SearchViewModel {
         scope.launch {
             val keysFlow = combine(
                 inputHelpVisible,
-                bookshelfSearchKeyFlow.debounce(300)
+                shelfFilterKey.debounce(300)
             ) { visible, key ->
                 if (visible) BookFilter.splitQuery(key)
                 else emptyList()
@@ -396,6 +591,43 @@ class SearchViewModel {
                 .incrementalFilter(skipFirst = true)
                 .flowOn(IoDispatcher).conflate().collect { books ->
                     _bookshelfBooks.value = books
+                }
+        }
+
+        // 标签建议: 单一最新输入流水线; 防抖 + mapLatest 取消旧块, 不靠代次
+        scope.launch {
+            tagQuery.debounce(300)
+                .distinctUntilChanged()
+                .mapLatest { query ->
+                    val items = if (query.text.isBlank() ||
+                        !query.helpVisible ||
+                        !query.scope.contains("::")
+                    ) {
+                        emptyList()
+                    } else {
+                        val resolved = withContext(IoDispatcher) {
+                            val url = query.scope.substringAfter("::", "")
+                            val source = url.takeIf { it.isNotBlank() }
+                                ?.let { AppDbProviders.get().bookSourceDao.getBookSource(it) }
+                            val script = source?.searchRule?.searchTags?.takeIf { it.isNotBlank() }
+                            if (source != null && script != null) source to script else null
+                        }
+                        if (resolved == null) {
+                            emptyList()
+                        } else {
+                            withContext(IoDispatcher) {
+                                currentCoroutineContext().ensureActive()
+                                evalSearchTags(resolved.first, resolved.second, query.text)
+                            }
+                        }
+                    }
+                    query to items
+                }
+                .catch { AppLog.put("搜索标签建议失败\n${it.message}", it) }
+                .collect { (query, items) ->
+                    synchronized(resultLock) {
+                        if (tagQuery.value == query) _tagSuggestions.value = items
+                    }
                 }
         }
     }
@@ -418,16 +650,19 @@ class SearchViewModel {
             isManualStopSearch = false
         }
         upHistory(text.trim())
+        requestTagSuggestions(text)
     }
 
-    /** 提交搜索 (对齐 SearchView.onQueryTextSubmit, 空词不提交)。 */
+    /** 提交搜索 (对齐 SearchView.onQueryTextSubmit; 关键词与标签至少一个非空)。 */
     fun onQuerySubmit() {
         val searchKey = query.value.trim()
-        if (searchKey.isEmpty()) return
+        val tagValues = selectedTagValues()
+        if (searchKey.isEmpty() && tagValues.isEmpty()) return
         isManualStopSearch = false
-        saveSearchKey(searchKey)
-        this.searchKey = ""
-        search(searchKey)
+        if (searchKey.isNotEmpty()) {
+            saveSearchKey(searchKey)
+        }
+        search(searchKey, tagValues, selectedTagNames())
         inputHelpVisible.value = false
     }
 
@@ -447,13 +682,14 @@ class SearchViewModel {
         inputHelpVisible.value = visible
         if (visible) {
             upHistory(query.value.trim())
+            requestTagSuggestions(query.value)
         }
     }
 
     /** 触底续搜 (对齐原 scrollToBottom)。 */
     fun scrollToBottom() {
         if (isManualStopSearch) return
-        if (!_isSearching.value && searchKey.isNotEmpty() && _hasMore.value) {
+        if (!_isSearching.value && hasSearchInput() && _hasMore.value) {
             search("")
         }
     }
@@ -465,6 +701,77 @@ class SearchViewModel {
             stop()
         } else {
             search("")
+        }
+    }
+
+    // ---- 搜索标签 ----
+
+    /** 已选标签值数组; 每次提交/重搜现取, 显示名不进入搜索模板。 */
+    private fun selectedTagValues(): List<String?> = _selectedTags.value.map { it.value }
+
+    /** 已选标签显示名数组; 与 [selectedTagValues] 同序, 仅随搜索轮次快照展示。 */
+    private fun selectedTagNames(): List<String> = _selectedTags.value.map { it.display }
+
+    /** 点选标签: 清空输入框文本 (词已转为标签, 不再作为普通输入), 文本编辑不参与标签值。 */
+    fun selectTag(tag: SearchTagItem) {
+        if (_selectedTags.value.any { it.display == tag.display && it.value == tag.value }) return
+        _selectedTags.value = _selectedTags.value + tag
+        if (query.value.isNotEmpty()) {
+            onQueryChange("")
+            synchronized(resultLock) { _tagSuggestions.value = emptyList() }
+        } else {
+            synchronized(resultLock) {
+                tagQuery.value = TagQuery("", "", false)
+                _tagSuggestions.value = emptyList()
+            }
+        }
+    }
+
+    /**
+     * 删除标签。
+     * [fieldFocused] = 输入框仍有焦点时只改条件不重搜 (等用户提交); 否则立即按新条件重搜。
+     */
+    fun removeTag(tag: SearchTagItem, fieldFocused: Boolean) {
+        _selectedTags.value = _selectedTags.value.filterNot {
+            it.display == tag.display && it.value == tag.value
+        }
+        if (fieldFocused) return
+        val key = query.value.trim()
+        val tagValues = selectedTagValues()
+        if (key.isEmpty() && tagValues.isEmpty()) {
+            resetTagState()
+            inputHelpVisible.value = true
+            return
+        }
+        // 失焦删除即重搜: 先收起帮助区, 否则新结果被帮助内容挡在下面
+        inputHelpVisible.value = false
+        search(key, tagValues, selectedTagNames())
+    }
+
+    /** 切换搜索范围: 作废当前轮次与已有结果, 避免新范围沿用旧源旧标签。 */
+    private fun resetTagState() {
+        currentRound.value = null
+        synchronized(resultLock) {
+            _searchBooks.tryEmit(emptyList())
+            _searchGroups.tryEmit(emptyList())
+            _isSearching.value = false
+            _hasMore.value = false
+            _tagSuggestions.value = emptyList()
+            tagQuery.value = TagQuery("", "", false)
+        }
+        searchCommandJob?.cancel()
+        searchModel.cancelSearch()
+        _selectedTags.value = emptyList()
+        _searchSources.value = emptyList()
+        _sourceSearchOptions.value = emptyMap()
+        searchBooksThrottleJob?.cancel()
+        searchBooksThrottleJob = null
+    }
+
+    /** 输入/范围/帮助区变化时更新建议流水线; 防抖与最新输入取消由 Flow 处理。 */
+    private fun requestTagSuggestions(text: String) {
+        synchronized(resultLock) {
+            tagQuery.value = TagQuery(text, searchScope.toString(), inputHelpVisible.value)
         }
     }
 
@@ -509,39 +816,55 @@ class SearchViewModel {
     private fun restartSearchBooksCollector() {
         searchBooksThrottleJob?.cancel()
         searchBooksThrottleJob = scope.launch {
-            searchBooksSource.throttleLatest(500).collect { _searchBooks.tryEmit(it) }
+            searchBooksSource.throttleLatest(500).collect { (round, books) ->
+                synchronized(resultLock) {
+                    if (currentRound.value === round) _searchBooks.tryEmit(books)
+                }
+            }
         }
     }
 
     /**
      * 开始搜索。
-     * @param key 搜索关键词。空字符串表示触底续搜 (沿用上次的 searchKey)。
+     * @param key 搜索关键词。空字符串且 [tagValues] 为空表示触底续搜 (沿用上次条件)。
+     * @param tagValues 已选标签值; 仅值进入搜索模板。
+     * @param tagNames 已选标签显示名; 仅展示用, 不进入搜索模板。
      * @param resetOptions 是否重置搜索选项 (单源搜索声明的可选项)。
      */
-    fun search(key: String, resetOptions: Boolean = true) {
-        if (key.isEmpty() && (_isSearching.value || searchKey.isEmpty())) return
+    fun search(
+        key: String,
+        tagValues: List<String?> = emptyList(),
+        tagNames: List<String> = emptyList(),
+        resetOptions: Boolean = true,
+    ) {
+        val newRound = key.isNotEmpty() || tagValues.isNotEmpty()
+        if (!newRound) {
+            val round = currentRound.value ?: return
+            searchCommandJob?.cancel()
+            synchronized(resultLock) { _isSearching.value = true }
+            searchCommandJob = scope.launch {
+                if (currentRound.value !== round) return@launch
+                searchModel.search(round)
+            }
+            return
+        }
+        val round = SearchRequest(key, tagValues, SearchScope(searchScope.toString()), tagNames)
+        currentRound.value = round
+        synchronized(resultLock) {
+            _searchBooks.tryEmit(emptyList())
+            _searchGroups.tryEmit(emptyList())
+            _isSearching.value = true
+            _hasMore.value = true
+        }
         searchCommandJob?.cancel()
-        _isSearching.value = true
+        searchModel.cancelSearch()
+        restartSearchBooksCollector()
+        if (resetOptions && _sourceSearchOptions.value.isNotEmpty()) {
+            _sourceSearchOptions.value = emptyMap()
+        }
         searchCommandJob = scope.launch {
-            if ((searchKey == key) || key.isNotEmpty()) {
-                searchModel.cancelSearch()
-                _isSearching.value = true
-                searchID++
-                _searchBooks.tryEmit(emptyList())
-                _searchGroups.tryEmit(emptyList())
-                restartSearchBooksCollector()
-                searchKey = key
-                _hasMore.value = true
-                if (resetOptions && sourceSearchOptions.isNotEmpty()) {
-                    sourceSearchOptions.clear()
-                    _searchOptionsVersion.value++
-                }
-            }
-            if (searchKey.isEmpty()) {
-                _isSearching.value = false
-                return@launch
-            }
-            searchModel.search(searchID, searchKey)
+            if (currentRound.value !== round) return@launch
+            searchModel.search(round)
         }
     }
 
@@ -549,6 +872,8 @@ class SearchViewModel {
     fun stop() {
         searchCommandJob?.cancel()
         searchModel.cancelSearch()
+        val round = currentRound.value
+        if (round != null) withCurrentRound(round) { _isSearching.value = false }
     }
 
     /** 暂停搜索 (生命周期 onPause)。 */
@@ -563,6 +888,7 @@ class SearchViewModel {
     fun onSearchScopeOk(newScope: SearchScope) {
         searchScope.update(newScope.toString())
         _scopeVersion.value++
+        resetTagState()
         checkSearch()
     }
 
@@ -576,6 +902,7 @@ class SearchViewModel {
     fun updateSearchScope(scope: String) {
         searchScope.update(scope, false)
         _scopeVersion.value++
+        resetTagState()
     }
 
     /** 切换精准搜索 (经 AppConfigProviders.setPrecisionSearch 持久化 + 触发重新搜索)。 */
@@ -590,6 +917,7 @@ class SearchViewModel {
     fun selectScopeAll() {
         searchScope.update("")
         _scopeVersion.value++
+        resetTagState()
         checkSearch()
     }
 
@@ -597,6 +925,7 @@ class SearchViewModel {
     fun removeScopeName(name: String) {
         searchScope.remove(name)
         _scopeVersion.value++
+        resetTagState()
         checkSearch()
     }
 
@@ -604,6 +933,7 @@ class SearchViewModel {
     fun onSearchEmptyConfirmSwitchAll() {
         searchScope.update("")
         _scopeVersion.value++
+        resetTagState()
         checkSearch()
     }
 
@@ -611,8 +941,7 @@ class SearchViewModel {
     fun onSearchEmptyConfirmDisablePrecision() {
         AppConfigProviders.get().setPrecisionSearch(false)
         precisionSearch.value = false
-        this.searchKey = ""
-        search(query.value)
+        search(query.value.trim(), selectedTagValues(), selectedTagNames())
     }
 
     // ---- 内部 ----
@@ -620,15 +949,16 @@ class SearchViewModel {
     /** 若搜索框中有内容且帮助区隐藏, 重新提交搜索。 */
     private fun checkSearch() {
         if (!inputHelpVisible.value) {
-            query.value.trim().let {
-                if (it.isNotEmpty()) setQuery(it, true)
+            val key = query.value.trim()
+            val tagValues = selectedTagValues()
+            if (key.isNotEmpty() || tagValues.isNotEmpty()) {
+                search(key, tagValues, selectedTagNames())
             }
         }
     }
 
     /** 更新搜索历史 (按 key 过滤或按时间, 300ms 防抖)。 */
     private fun upHistory(key: String? = null) {
-        bookshelfSearchKeyFlow.value = key.orEmpty()
         booksFlowJob?.cancel()
         booksFlowJob = scope.launch {
             delay(300)

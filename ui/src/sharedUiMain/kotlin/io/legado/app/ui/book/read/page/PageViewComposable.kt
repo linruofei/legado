@@ -17,7 +17,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -27,7 +26,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -54,11 +52,11 @@ import io.legado.app.ui.compose.platform.readerSystemBarPadding
 import io.legado.app.ui.compose.platform.rememberColor
 import io.legado.app.utils.formatTimeOfDay
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.merge
-import legado.ui.generated.resources.Res
-import org.jetbrains.compose.resources.decodeToImageBitmap
 
 /**
  * KMP 版阅读页面视图：用 Compose 替代 app 端 `PageView` (FrameLayout + ViewBookPageBinding)。
@@ -798,10 +796,19 @@ fun ScrollPageView(
         ensureTextLayoutCache(page, measurer, style, density)
     }
     // 正文图失败占位（同 PageContentCanvas 语义）
-    val failedImage by produceState<ImageBitmap?>(null) {
-        value = runCatching {
-            Res.readBytes("drawable/image_loading_error.png").decodeToImageBitmap()
-        }.getOrNull()
+    val failedImage = rememberImageErrorPlaceholder()
+    // 连续滚动模式一个画布连排三页: 图片由本渲染位持有, 按真实可见矩形 (滚动偏移 +
+    // 各页高累加 + 行的可见判据) 取集合; 集合一变即释放离开的图,
+    // collectLatest 同时取消它们的未完成加载。
+    val pageImages = rememberRenderedPageImages()
+    LaunchedEffect(scrollDelegate, ReaderImageCache.sessionToken) {
+        visibleImageSourceFlow(
+            renderVersion = { scrollDelegate.renderVersion },
+            pages = { (0..2).map { scrollDelegate.renderPage(it) } },
+            contentOffset = { scrollDelegate.contentOffset },
+        )
+            .distinctUntilChanged()
+            .collectLatest { sources -> syncRenderedImages(sources, pageImages) }
     }
 
     Box(
@@ -902,6 +909,9 @@ fun ScrollPageView(
                                 searchHighlight = selection?.searchHighlight,
                                 chapterHighlights = chapterHighlights,
                                 pagePos = i,
+                                renderedImages = { src ->
+                                    ReaderImageCache.renderKey(src)?.let { pageImages[it] }
+                                },
                             )
                             offsetY += page.height
                         }
